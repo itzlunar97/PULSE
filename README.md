@@ -97,7 +97,18 @@ pip install -r requirements.txt
 python hwmonitor.py
 ```
 
-To run it without a console window, use `pythonw hwmonitor.py`.
+### Running without a console window
+
+`python hwmonitor.py` also opens a console window behind PULSE. To open only the PULSE window:
+
+- **Double-click `PULSE.pyw`.** Windows opens `.pyw` files with `pythonw`, Python's windowless launcher.
+- **Or run it with `pythonw`** from a terminal or the Run box (`Win` + `R`):
+  ```bash
+  pythonw hwmonitor.py
+  ```
+- **Desktop shortcut:** right-click `PULSE.pyw` → **Show more options** → **Send to** → **Desktop (create shortcut)**. On Windows 10, **Send to** is directly in the right-click menu.
+
+Closing the PULSE window fully exits the program; nothing keeps running in the background. Without a console, any error messages are hidden. If PULSE won't start, run `python hwmonitor.py` once to see them.
 
 ### Command-line options
 
@@ -108,7 +119,7 @@ To run it without a console window, use `pythonw hwmonitor.py`.
 | `--processes` | Open on the Processes tab |
 | `--mini` | Start in mini overlay mode |
 
-Without an option, PULSE opens the way you left it.
+Without an option, PULSE opens the way you left it. The options also work with `pythonw` and `PULSE.pyw`, e.g. `pythonw hwmonitor.py --mini`.
 
 ---
 
