@@ -23,20 +23,77 @@ from functools import lru_cache
 
 import psutil
 
-# ---------------------------------------------------------------- palette
-BG = "#0A0C10"
-CARD = "#12151C"
-CARD_EDGE = "#1C212C"
-TRACK = "#1E2430"
-TEXT = "#E8ECF4"
-MUTED = "#6B7488"
-CYAN = "#22D3EE"      # CPU
-MAGENTA = "#FF4D8D"   # GPU
-VIOLET = "#A78BFA"    # memory
-LIME = "#B6FF3B"      # storage
-AMBER = "#FFB020"     # network
-WARN = "#FFB020"
-HOT = "#FF4D4D"
+# ---------------------------------------------------------------- themes
+# Each theme sets every colour PULSE draws with. The accent names are historical: CYAN is the
+# CPU/upload accent, MAGENTA the GPU accent, VIOLET memory, LIME storage, AMBER network.
+THEMES = {
+    "pulse": dict(
+        name="Pulse", dark=True,
+        BG="#0A0C10", CARD="#12151C", CARD_EDGE="#1C212C", TRACK="#1E2430", TEXT="#E8ECF4", MUTED="#6B7488",
+        CYAN="#22D3EE", MAGENTA="#FF4D8D", VIOLET="#A78BFA", LIME="#B6FF3B", AMBER="#FFB020",
+        WARN="#FFB020", HOT="#FF4D4D",
+        HEAT=["#141A26", "#3B2A8F", "#FF4D8D", "#FFB020", "#FFF3B0"],
+        WAVE_DOWN=["#4A2A8F", "#FF4D8D", "#FFB020", "#FFF3B0"], WAVE_UP=["#0E4C5C", "#22D3EE", "#B5F5FF"],
+        UNLIT="#161B26", AXIS="#2A3142"),
+    "synthwave": dict(
+        name="Synthwave", dark=True,
+        BG="#0D0716", CARD="#160D24", CARD_EDGE="#2A1840", TRACK="#2A1B3D", TEXT="#F5E9FF", MUTED="#8A74A8",
+        CYAN="#00E5FF", MAGENTA="#FF2E97", VIOLET="#B967FF", LIME="#FFE45C", AMBER="#FF8A3D",
+        WARN="#FFB13B", HOT="#FF3B5C",
+        HEAT=["#1A0F2B", "#5B1A8C", "#FF2E97", "#FF8A3D", "#FFE45C"],
+        WAVE_DOWN=["#5B1A8C", "#FF2E97", "#FF8A3D", "#FFE45C"], WAVE_UP=["#0B3D5C", "#00E5FF", "#C2F7FF"],
+        UNLIT="#1C1230", AXIS="#3A2752"),
+    "terminal": dict(
+        name="Terminal", dark=True,
+        BG="#050805", CARD="#0A110B", CARD_EDGE="#15241A", TRACK="#142019", TEXT="#D4FFD9", MUTED="#5E8A66",
+        CYAN="#39FF6A", MAGENTA="#A6FF00", VIOLET="#00FFC6", LIME="#7DFFB0", AMBER="#FFC23D",
+        WARN="#FFC23D", HOT="#FF5544",
+        HEAT=["#0B140D", "#0F4D22", "#22B24A", "#9BFF3D", "#EFFFB0"],
+        WAVE_DOWN=["#0F4D22", "#22B24A", "#9BFF3D", "#EFFFB0"], WAVE_UP=["#0E3A33", "#00FFC6", "#C6FFF2"],
+        UNLIT="#0E1810", AXIS="#1E3324"),
+    "nord": dict(
+        name="Nord", dark=True,
+        BG="#242933", CARD="#2E3440", CARD_EDGE="#3B4252", TRACK="#3B4252", TEXT="#ECEFF4", MUTED="#8691A6",
+        CYAN="#88C0D0", MAGENTA="#B48EAD", VIOLET="#81A1C1", LIME="#A3BE8C", AMBER="#EBCB8B",
+        WARN="#EBCB8B", HOT="#BF616A",
+        HEAT=["#2B313C", "#5E81AC", "#88C0D0", "#EBCB8B", "#ECEFF4"],
+        WAVE_DOWN=["#5E81AC", "#B48EAD", "#EBCB8B", "#ECEFF4"], WAVE_UP=["#3B5566", "#88C0D0", "#D8EEF5"],
+        UNLIT="#333A47", AXIS="#4C566A"),
+    "ember": dict(
+        name="Ember", dark=True,
+        BG="#0D0907", CARD="#17100C", CARD_EDGE="#2A1D15", TRACK="#2A1C14", TEXT="#FFF1E6", MUTED="#9C8172",
+        CYAN="#FF8A3D", MAGENTA="#FF3D3D", VIOLET="#FFC857", LIME="#FFE6A8", AMBER="#FF5E8A",
+        WARN="#FFC857", HOT="#FF2D2D",
+        HEAT=["#1A100B", "#5C1A0E", "#C2341B", "#FF8A3D", "#FFE6A8"],
+        WAVE_DOWN=["#5C1A0E", "#C2341B", "#FF8A3D", "#FFE6A8"], WAVE_UP=["#4A1530", "#FF5E8A", "#FFD1DE"],
+        UNLIT="#1E1510", AXIS="#3A2A1F"),
+    "glacier": dict(
+        name="Glacier", dark=True,
+        BG="#070B12", CARD="#0D1420", CARD_EDGE="#1A2638", TRACK="#182233", TEXT="#E6F1FF", MUTED="#6E83A3",
+        CYAN="#5CC8FF", MAGENTA="#7B9CFF", VIOLET="#B4C8FF", LIME="#6EF2E0", AMBER="#A0E9FF",
+        WARN="#FFD166", HOT="#FF5C7A",
+        HEAT=["#0F1826", "#1E3A6E", "#3F7FE0", "#7FD3FF", "#E8F7FF"],
+        WAVE_DOWN=["#1E3A6E", "#3F7FE0", "#7FD3FF", "#E8F7FF"], WAVE_UP=["#123B44", "#6EF2E0", "#D6FFF9"],
+        UNLIT="#111B2A", AXIS="#22324A"),
+    "graphite": dict(
+        name="Graphite", dark=True,
+        BG="#0B0B0C", CARD="#141416", CARD_EDGE="#232326", TRACK="#232326", TEXT="#F2F2F2", MUTED="#7A7A80",
+        CYAN="#E6E6E6", MAGENTA="#BDBDBD", VIOLET="#9E9E9E", LIME="#D4D4D4", AMBER="#F5F5F5",
+        WARN="#FFB020", HOT="#FF4D4D",  # alerts keep their colour so they still stand out
+        HEAT=["#18181B", "#3A3A40", "#7A7A82", "#C4C4CC", "#FFFFFF"],
+        WAVE_DOWN=["#3A3A40", "#7A7A82", "#C4C4CC", "#FFFFFF"], WAVE_UP=["#2A2A2E", "#8A8A92", "#E0E0E6"],
+        UNLIT="#18181B", AXIS="#2C2C31"),
+    "daylight": dict(
+        name="Daylight", dark=False,
+        BG="#EEF1F6", CARD="#FFFFFF", CARD_EDGE="#D9DEE8", TRACK="#E3E7EF", TEXT="#141820", MUTED="#6B7385",
+        CYAN="#0891B2", MAGENTA="#DB2777", VIOLET="#7C3AED", LIME="#65A30D", AMBER="#D97706",
+        WARN="#D97706", HOT="#DC2626",
+        HEAT=["#EDF0F6", "#C7D2FE", "#8B5CF6", "#DB2777", "#9F1239"],
+        WAVE_DOWN=["#C4B5FD", "#8B5CF6", "#DB2777", "#9F1239"], WAVE_UP=["#A5F3FC", "#0891B2", "#155E75"],
+        UNLIT="#EDF0F5", AXIS="#CBD2DE"),
+}
+THEME_ORDER = list(THEMES)
+THEME = "pulse"
 
 ICON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pulse.ico")
 LOGO_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pulse.png")
@@ -54,24 +111,33 @@ def blend(a, b, t):
     return "#%02x%02x%02x" % tuple(int(b[i] + (a[i] - b[i]) * t) for i in range(3))
 
 
-HEAT_STOPS = ["#141A26", "#3B2A8F", "#FF4D8D", "#FFB020", "#FFF3B0"]  # cold -> white-hot
-GRID = blend(CARD_EDGE, CARD, 0.7)
-
-
 def heat_color(t):
     t = min(max(t, 0.0), 1.0) * (len(HEAT_STOPS) - 1)
     i = min(int(t), len(HEAT_STOPS) - 2)
     return blend(HEAT_STOPS[i + 1], HEAT_STOPS[i], t - i)
 
 
-HEAT_LUT = [heat_color(i / 100) for i in range(101)]  # 0-100 -> colour, precomputed
+WAVE_N = 300  # network waveform: 30 s of history at 10 samples/s
 
-# network waveform
-WAVE_N = 300                     # 30 s of history at 10 samples/s
-WAVE_DOWN = ["#4A2A8F", "#FF4D8D", "#FFB020", "#FFF3B0"]   # violet -> magenta -> amber -> white-hot
-WAVE_UP = ["#0E4C5C", "#22D3EE", "#B5F5FF"]                # deep teal -> cyan -> ice
-UNLIT = "#161B26"
-AXIS = "#2A3142"
+
+def apply_theme(key):
+    """Switch every palette colour (module globals read at draw time) to the given theme."""
+    global THEME, BG, CARD, CARD_EDGE, TRACK, TEXT, MUTED, CYAN, MAGENTA, VIOLET, LIME, AMBER, WARN, HOT
+    global HEAT_STOPS, WAVE_DOWN, WAVE_UP, UNLIT, AXIS, GRID, HEAT_LUT
+    if key not in THEMES:
+        key = "pulse"
+    t = THEMES[key]
+    THEME = key
+    BG, CARD, CARD_EDGE, TRACK, TEXT, MUTED = t["BG"], t["CARD"], t["CARD_EDGE"], t["TRACK"], t["TEXT"], t["MUTED"]
+    CYAN, MAGENTA, VIOLET, LIME, AMBER = t["CYAN"], t["MAGENTA"], t["VIOLET"], t["LIME"], t["AMBER"]
+    WARN, HOT = t["WARN"], t["HOT"]
+    HEAT_STOPS, WAVE_DOWN, WAVE_UP, UNLIT, AXIS = t["HEAT"], t["WAVE_DOWN"], t["WAVE_UP"], t["UNLIT"], t["AXIS"]
+    GRID = blend(CARD_EDGE, CARD, 0.7)
+    HEAT_LUT = [heat_color(i / 100) for i in range(101)]  # 0-100 -> colour, precomputed
+    return key
+
+
+apply_theme("pulse")
 
 
 def ramp(stops, t):
@@ -584,6 +650,7 @@ DEFAULTS = {
     "geometry": None, "mini_geometry": None, "maximized": False,
     "tab": "overview", "pinned": False, "mini": False, "proc_sort": "cpu",
     "splash": True,  # startup screen while sensors warm up (or launch with --no-splash)
+    "theme": "pulse",  # pulse, synthwave, terminal, nord, ember, glacier, graphite, daylight
     "lhm_url": "http://localhost:8085/data.json",
     # alert limits; an alert fires after 3 consecutive seconds at or above the limit
     "alerts": {"cpu_load": 95, "cpu_temp": 90, "gpu_temp": 83, "ram": 90, "vram": 95, "disk": 95},
@@ -852,11 +919,13 @@ class Splash:
 
 
 class App:
-    MIN_FULL = (1000, 680)
-    TABS = (("overview", "Overview", CYAN), ("network", "Network", AMBER), ("processes", "Processes", VIOLET))
+    MIN_FULL = (1040, 680)
+    # accent is the palette name, looked up at draw time so it follows the theme
+    TABS = (("overview", "Overview", "CYAN"), ("network", "Network", "AMBER"), ("processes", "Processes", "VIOLET"))
 
     def __init__(self):
         self.cfg = load_settings()
+        self.cfg["theme"] = apply_theme(self.cfg["theme"])  # before anything is drawn (incl. the splash)
         try:  # own taskbar identity, so Windows shows PULSE's icon instead of grouping it under Python
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("PULSE.HardwareMonitor")
         except Exception:
@@ -899,9 +968,12 @@ class App:
         for i, n in enumerate(names):
             self.root.bind(str(i + 1), lambda e, n=n: self.set_tab(n))
         self.root.bind("<Control-Tab>", lambda e: self.cycle_tab())
-        for key, fn in (("t", self.toggle_pin), ("m", self.toggle_mini), ("l", self.toggle_rec)):
+        for key, fn in (("t", self.toggle_pin), ("m", self.toggle_mini), ("l", self.toggle_rec),
+                        ("p", self.toggle_picker)):
             self.root.bind(key, lambda e, fn=fn: fn())
             self.root.bind(key.upper(), lambda e, fn=fn: fn())
+        self.root.bind("<Escape>", lambda e: self.close_picker())
+        self.picker_open = False
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         # modes
         self.pinned = False
@@ -973,7 +1045,9 @@ class App:
         """Generator: each yield hands control back to Tk (status, progress) so the splash keeps moving."""
         if not self.splash:  # no startup screen: open straight away
             self.s = Stats(self.cfg["lhm_url"])
-            self._show_main(1.0)
+            self._show_main(0.0)
+            yield None
+            self._refresh_frame()  # appear one frame later, with the title bar styled
             return
         yield "Connecting to sensors", 0.12
         self.s = Stats(self.cfg["lhm_url"])
@@ -1048,6 +1122,77 @@ class App:
     def toggle_pin(self):
         self.set_pin(not self.pinned)
 
+    def _refresh_frame(self):
+        """Re-style the title bar and make Windows actually repaint it. Windows 10 only redraws a
+        dark/light title bar change reliably when the window's opacity changes, so nudge it."""
+        self._dark_titlebar()
+        self.root.attributes("-alpha", 0.99)
+        self.root.after(30, lambda: self.root.attributes("-alpha", 1.0))
+
+    # ---- themes
+    def set_theme(self, key):
+        light_dark_changed = THEMES[THEME]["dark"] != THEMES.get(key, THEMES["pulse"])["dark"]
+        self.cfg["theme"] = apply_theme(key)
+        self.root.configure(bg=BG)
+        self.cv.configure(bg=BG)
+        self._wave_pal = {}  # cached waveform colours belong to the old theme
+        if light_dark_changed:
+            self.root.after_idle(self._refresh_frame)  # title bar switches between light and dark
+        else:
+            self.root.after_idle(self._dark_titlebar)  # caption colour (Windows 11)
+        self._size = None
+
+    def toggle_picker(self):
+        if self.mini:  # no room for the picker: cycle to the next theme instead
+            i = THEME_ORDER.index(THEME)
+            self.set_theme(THEME_ORDER[(i + 1) % len(THEME_ORDER)])
+            return
+        self.picker_open = not self.picker_open
+        self._size = None
+
+    def close_picker(self):
+        if self.picker_open:
+            self.picker_open = False
+            self._size = None
+
+    def draw_picker(self, W, H):
+        self.c.extra = ("overlay",)  # stays above the animated layer
+        self.c.create_rectangle(0, 0, W, H, fill=BG, stipple="gray50", outline="")  # dim the dashboard
+        self.add_hit(0, 0, W, H, self.close_picker)  # click outside the panel closes it
+        cols, pad, gap, ch = 4, 24, 14, 104
+        rows = (len(THEME_ORDER) + cols - 1) // cols
+        pw = min(W - 100, 860)
+        cw = (pw - 2 * pad - (cols - 1) * gap) / cols
+        ph = 64 + rows * ch + (rows - 1) * gap + 24
+        px, py = (W - pw) / 2, (H - ph) / 2
+        self.rrect(px, py, pw, ph, 18, CARD, CARD_EDGE)
+        self.add_hit(px, py, px + pw, py + ph, lambda: None)  # clicks on the panel itself don't close it
+        self.text(px + pad, py + 31, "COLOUR THEME", 10, TEXT, True)
+        self.text(px + pad + 124, py + 31, "click a theme to apply  ·  P or Esc to close", 8, MUTED)
+        self.pill(px + pw - pad - 64, py + 18, 64, 26, "DONE", True, TEXT, self.close_picker)
+        for i, key in enumerate(THEME_ORDER):
+            t = THEMES[key]
+            r, c = divmod(i, cols)
+            cx, cy = px + pad + c * (cw + gap), py + 60 + r * (ch + gap)
+            sel = key == THEME
+            if sel:  # selection ring
+                self.rrect(cx - 4, cy - 4, cw + 8, ch + 8, 15, "", CYAN)
+                self.rrect(cx - 3, cy - 3, cw + 6, ch + 6, 14, "", CYAN)
+            self.rrect(cx, cy, cw, ch, 12, t["BG"], t["CARD_EDGE"])
+            self.rrect(cx + 8, cy + 8, cw - 16, ch - 16, 9, t["CARD"], t["CARD_EDGE"])
+            self.c.create_text(cx + 20, cy + 27, text=t["name"], anchor="w", fill=t["TEXT"], font=(UI, 10, "bold"))
+            if sel:
+                self.c.create_text(cx + cw - 20, cy + 27, text="✓", anchor="e", fill=t["CYAN"], font=(UI, 11, "bold"))
+            for j, col in enumerate((t["CYAN"], t["MAGENTA"], t["VIOLET"], t["LIME"], t["AMBER"])):
+                dx = cx + 25 + j * 18
+                self.c.create_oval(dx - 5, cy + 47, dx + 5, cy + 57, fill=col, outline="")
+            n, x0, x1 = 24, cx + 20, cx + cw - 20
+            for j in range(n):  # the theme's heat-map gradient
+                self.c.create_rectangle(x0 + (x1 - x0) * j / n, cy + 68, x0 + (x1 - x0) * (j + 1) / n + 0.5, cy + 80,
+                                        fill=ramp(t["HEAT"], j / (n - 1)), outline="")
+            self.add_hit(cx, cy, cx + cw, cy + ch, lambda k=key: self.set_theme(k))
+        self.c.extra = ()
+
     def toggle_mini(self):
         if not self.mini:
             if self.root.state() == "zoomed":
@@ -1079,7 +1224,7 @@ class App:
     def on_close(self):
         cfg = self.cfg
         zoomed = self.root.state() == "zoomed"
-        cfg.update(tab=self.tab, pinned=self.pinned, mini=self.mini, proc_sort=self.procs_sort,
+        cfg.update(tab=self.tab, pinned=self.pinned, mini=self.mini, proc_sort=self.procs_sort, theme=THEME,
                    maximized=zoomed and not self.mini)
         if self.mini:
             cfg["mini_geometry"] = self.root.geometry()
@@ -1142,17 +1287,17 @@ class App:
 
     # ---- header
     def draw_tabs(self, W):
-        tw, th, gap = 130, 32, 6
+        tw, th, gap = 122, 32, 6
         x = W / 2 - (len(self.TABS) * tw + (len(self.TABS) - 1) * gap) / 2
         y = 18
         for i, (name, title, accent) in enumerate(self.TABS):
             tx = x + i * (tw + gap)
             active = name == self.tab
             self.rrect(tx, y, tw, th, 16, TRACK if active else CARD, CARD_EDGE)
-            self.c.create_oval(tx + 18, y + th / 2 - 3, tx + 24, y + th / 2 + 3,
-                               fill=accent if active else MUTED, outline="")
-            self.text(tx + 32, y + th / 2, title.upper(), 9, TEXT if active else MUTED, True)
-            self.text(tx + tw - 16, y + th / 2, str(i + 1), 8, MUTED, False, "e")
+            self.c.create_oval(tx + 16, y + th / 2 - 3, tx + 22, y + th / 2 + 3,
+                               fill=globals()[accent] if active else MUTED, outline="")
+            self.text(tx + 29, y + th / 2, title.upper(), 9, TEXT if active else MUTED, True)
+            self.text(tx + tw - 13, y + th / 2, str(i + 1), 8, MUTED, False, "e")
             self.add_hit(tx, y, tx + tw, y + th, lambda n=name: self.set_tab(n))
 
     def pill(self, x, y, w, h, label, active, color, action, outline=None):
@@ -1173,11 +1318,12 @@ class App:
             rec_label = f"●  {el // 60}:{el % 60:02d}"
         else:
             rec_label = "●  REC"
-        x = W - pad - 92
+        x = W - pad - 86
         for label, active, color, action, w, outline in (
-                ("MINI", False, TEXT, self.toggle_mini, 54, None),
-                ("PIN", self.pinned, CYAN, self.toggle_pin, 48, None),
-                (rec_label, rec, HOT, self.toggle_rec, 70, HOT if rec else None)):
+                ("MINI", False, TEXT, self.toggle_mini, 50, None),
+                ("PIN", self.pinned, CYAN, self.toggle_pin, 44, None),
+                (rec_label, rec, HOT, self.toggle_rec, 66, HOT if rec else None),
+                ("◐  THEME", self.picker_open, VIOLET, self.toggle_picker, 74, None)):
             x -= w
             self.pill(x, 21, w, 26, label, active, color, action, outline)
             x -= 6
@@ -1195,23 +1341,27 @@ class App:
                 self.hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id())
             hwnd = self.hwnd
             dwm = ctypes.windll.dwmapi.DwmSetWindowAttribute
-            one = ctypes.byref(ctypes.c_int(1))
-            if dwm(hwnd, 20, one, 4) != 0:                             # dark mode
-                dwm(hwnd, 19, one, 4)                                  # pre-20H1 builds
-            dwm(hwnd, 35, ctypes.byref(ctypes.c_int(0x00100C0A)), 4)   # caption colour (Win11)
-            # nudge the frame so Windows repaints the title bar
+            dark = ctypes.byref(ctypes.c_int(1 if THEMES[THEME]["dark"] else 0))  # light theme -> light title bar
+            if dwm(hwnd, 20, dark, 4) != 0:                            # dark mode
+                dwm(hwnd, 19, dark, 4)                                 # pre-20H1 builds
+            r, g, b = (int(BG[i:i + 2], 16) for i in (1, 3, 5))
+            dwm(hwnd, 35, ctypes.byref(ctypes.c_int(r | g << 8 | b << 16)), 4)  # caption colour = theme (Win11)
+            # make Windows repaint the title bar now, not on the next activation
             # SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
             ctypes.windll.user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020)
+            # RDW_INVALIDATE | RDW_UPDATENOW | RDW_FRAME
+            ctypes.windll.user32.RedrawWindow(hwnd, None, None, 0x0001 | 0x0100 | 0x0400)
         except Exception:
             pass
 
     # ---- primitives
-    def text(self, x, y, s, size=10, color=TEXT, bold=False, anchor="w", font=UI):
-        self.c.create_text(x, y, text=s, fill=color, anchor=anchor,
+    # colour defaults are None (resolved at draw time) so they follow the active theme
+    def text(self, x, y, s, size=10, color=None, bold=False, anchor="w", font=UI):
+        self.c.create_text(x, y, text=s, fill=color or TEXT, anchor=anchor,
                            font=(font, size, "bold" if bold else "normal"))
 
-    def label(self, x, y, s, color=MUTED, anchor="w"):
-        self.text(x, y, s.upper(), 8, color, True, anchor)
+    def label(self, x, y, s, color=None, anchor="w"):
+        self.text(x, y, s.upper(), 8, color or MUTED, True, anchor)
 
     def card(self, x, y, w, h, accent, title, sub=""):
         self.rrect(x, y, w, h, 16, CARD, CARD_EDGE)
@@ -1241,7 +1391,8 @@ class App:
             self.text(cx, cy + r * 0.42, small, 9, MUTED, False, "center")
 
     @animated
-    def bar(self, key, x, y, w, h, val, color, bg=TRACK):
+    def bar(self, key, x, y, w, h, val, color, bg=None):
+        bg = bg or TRACK
         self.c.cur = "a"
         val = self.ease(key, val)
         self.rrect(x, y, w, h, h / 2, bg)
@@ -1251,7 +1402,8 @@ class App:
         self.c.cur = "s"
 
     @animated
-    def spark(self, x, y, w, h, data, color, maxv=100, bg=CARD):
+    def spark(self, x, y, w, h, data, color, maxv=100, bg=None):
+        bg = bg or CARD
         for i in range(1, 4):  # faint grid: static layer, never changes between samples
             gy = y + h * i / 4
             self.c.create_line(x, gy, x + w, gy, fill=GRID)
@@ -1308,9 +1460,9 @@ class App:
             self.c.create_rectangle(right - w + i * w / n, y - 3, right - w + (i + 1) * w / n, y + 3,
                                     fill=heat_color(i / (n - 1)), outline="")
 
-    def stat(self, x, y, name, value, color=TEXT):
+    def stat(self, x, y, name, value, color=None):
         self.label(x, y, name)
-        self.text(x, y + 20, value, 15, color, False, "w", NUM)
+        self.text(x, y + 20, value, 15, color or TEXT, False, "w", NUM)
 
     # ---- panels
     def draw_cpu(self, x, y, w, h):
@@ -1747,6 +1899,8 @@ class App:
         else:
             self.draw_overview(W, H)
         self.draw_alerts(W, H)
+        if self.picker_open:
+            self.draw_picker(W, H)
 
     def draw_overview(self, W, H):
         pad, gap = 22, 16

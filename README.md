@@ -1,6 +1,6 @@
 # PULSE — Hardware Monitor for Windows
 
-**PULSE** is a sleek, dark-themed, real-time hardware monitor for Windows. It shows CPU, GPU, memory, storage, network and per-program activity in one window, using heat maps, smooth animated gauges and a pixelated network waveform. Threshold alerts, CSV logging and a compact always-on-top overlay are built in.
+**PULSE** is a sleek, real-time hardware monitor for Windows. It shows CPU, GPU, memory, storage, network and per-program activity in one window, using heat maps, smooth animated gauges and a pixelated network waveform. Threshold alerts, CSV logging, a compact always-on-top overlay and eight colour themes are built in.
 
 It is a single Python file with one dependency (`psutil`). It's built to stay light while it runs: about 15–20% of one CPU core at a smooth 30 fps, and about 1% while minimised.
 
@@ -75,6 +75,22 @@ The files open directly in Excel, Google Sheets, or any plotting tool.
 - **MINI** (or `M`) shrinks PULSE to a small **always-on-top overlay** with CPU, GPU, RAM and network. **FULL** returns to the full window.
 - **PIN** (or `T`) keeps the full window on top of other windows.
 
+### Colour themes
+Click **◐ THEME** (or press `P`) to open the theme picker. Each card previews that theme's background, accent colours and heat-map gradient, and clicking one applies it instantly. Everything follows the theme: cards, gauges, graphs, heat maps, the network waveform, the startup screen, and the window's title bar (light for Daylight, dark for the rest). Your choice is remembered.
+
+| Theme | Look |
+|---|---|
+| **Pulse** (default) | Neon cyan, magenta and violet on near-black |
+| **Synthwave** | Hot pink, electric cyan and sunset orange on deep purple |
+| **Terminal** | Green-phosphor console look with amber highlights |
+| **Nord** | Calm, frosty arctic blues on slate |
+| **Ember** | Fiery reds, oranges and gold on warm charcoal |
+| **Glacier** | Icy blues and aqua on midnight navy |
+| **Graphite** | Monochrome greys. Alerts keep their colour so they still stand out. |
+| **Daylight** | Light theme with saturated accents, for bright rooms |
+
+In mini mode, `P` cycles to the next theme.
+
 ### Startup screen
 When PULSE opens, a startup screen with the crescent-moon logo and a progress bar shows while it connects to the sensors and takes a first full reading. CPU usage has to be measured over about a second, so this lets the dashboard open with **real numbers instead of zeros**. Once everything is ready, the startup screen **crossfades** into the dashboard. The whole sequence takes about 2 seconds. To skip it, launch with `--no-splash` or set `"splash": false` in the [settings file](#settings).
 
@@ -138,6 +154,8 @@ Without an option, PULSE opens the way you left it. The options also work with `
 | `M` | Toggle mini overlay |
 | `T` | Toggle always-on-top (pin) |
 | `L` | Start or stop CSV logging |
+| `P` | Open or close the theme picker (in mini mode, cycle themes) |
+| `Esc` | Close the theme picker |
 
 All of these are also clickable buttons in the header.
 
@@ -161,6 +179,7 @@ Settings are stored in `%APPDATA%\PULSE\settings.json`. The file is created the 
 
 ```json
 {
+  "theme": "pulse",
   "splash": true,
   "lhm_url": "http://localhost:8085/data.json",
   "alerts": {
@@ -174,7 +193,7 @@ Settings are stored in `%APPDATA%\PULSE\settings.json`. The file is created the 
 }
 ```
 
-Delete the file to reset everything to defaults.
+`theme` can be `pulse`, `synthwave`, `terminal`, `nord`, `ember`, `glacier`, `graphite` or `daylight`. The picker sets it for you. Delete the file to reset everything to defaults.
 
 ---
 
