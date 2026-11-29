@@ -38,6 +38,8 @@ AMBER = "#FFB020"     # network
 WARN = "#FFB020"
 HOT = "#FF4D4D"
 
+ICON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pulse.ico")
+
 NUM = "Bahnschrift"
 UI = "Segoe UI"
 HIST = 60
@@ -769,8 +771,17 @@ class App:
 
     def __init__(self):
         self.cfg = load_settings()
+        try:  # own taskbar identity, so Windows shows PULSE's icon instead of grouping it under Python
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("PULSE.HardwareMonitor")
+        except Exception:
+            pass
         self.root = tk.Tk()
         self.root.title("PULSE  -  Hardware Monitor")
+        if os.path.exists(ICON_PATH):
+            try:
+                self.root.iconbitmap(default=ICON_PATH)  # window corner, taskbar and Alt+Tab
+            except tk.TclError:
+                pass
         self.root.minsize(*self.MIN_FULL)
         self.root.geometry(safe_geometry(self.cfg["geometry"], "1100x760"))
         self.root.configure(bg=BG)
