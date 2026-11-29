@@ -102,8 +102,9 @@ LOGO_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pulse.png"
 
 NUM = "Bahnschrift"
 UI = "Segoe UI"
+VERSION = "1.0.0"
 HIST = 60
-DEMO = "--demo" in sys.argv  # simulated data (for presentations and screenshots); nothing is read from this PC
+DEMO ="--demo" in sys.argv  # simulated data (for presentations and screenshots); nothing is read from this PC
 
 
 @lru_cache(maxsize=256)
@@ -189,8 +190,12 @@ class NVML:
         L, h, ref = self.lib, self.h, ctypes.byref
         u, m = self._Util(), self._Mem()
         t, p, pl, clk = ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint()
+        fan, mclk, ps = ctypes.c_uint(), ctypes.c_uint(), ctypes.c_int()
         ok = lambda rc: rc == 0  # noqa: E731
         return {
+            "fan": float(fan.value) if ok(L.nvmlDeviceGetFanSpeed(h, ref(fan))) else None,  # % of max
+            "mem_clock": float(mclk.value) if ok(L.nvmlDeviceGetClockInfo(h, 2, ref(mclk))) else None,
+            "pstate": ps.value if ok(L.nvmlDeviceGetPerformanceState(h, ref(ps))) else None,
             "name": self.name,
             "util": float(u.gpu) if ok(L.nvmlDeviceGetUtilizationRates(h, ref(u))) else None,
             "temp": float(t.value) if ok(L.nvmlDeviceGetTemperature(h, 0, ref(t))) else None,
@@ -231,6 +236,89 @@ class CpuClock:
                     self.pdh.PdhGetFormattedCounterValue(self.c, 0x200, None, ctypes.byref(v)) == 0):
                 return self.base * v.doubleValue / 100
         return self.base
+
+
+class GenericGPU:
+    """Any GPU (AMD, Intel, NVIDIA) via Windows' own GPU performance counters, the same source
+    Task Manager uses. Gives utilisation and dedicated memory; temperature, power and clock come
+    from LibreHardwareMonitor when it is running. Adapters are listed with DXGI."""
+
+    class _Desc(ctypes.Structure):  # DXGI_ADAPTER_DESC1
+        _fields_ = [("Description", ctypes.c_wchar * 128), ("VendorId", ctypes.c_uint), ("DeviceId", ctypes.c_uint),
+                    ("SubSysId", ctypes.c_uint), ("Revision", ctypes.c_uint), ("DedicatedVideoMemory", ctypes.c_size_t),
+                    ("DedicatedSystemMemory", ctypes.c_size_t), ("SharedSystemMemory", ctypes.c_size_t),
+                    ("LuidLow", ctypes.c_uint32), ("LuidHigh", ctypes.c_int32), ("Flags", ctypes.c_uint)]
+
+    class _Item(ctypes.Structure):  # PDH_FMT_COUNTERVALUE_ITEM_W (64-bit layout)
+        _fields_ = [("name", ctypes.c_wchar_p), ("status", ctypes.c_ulong), ("value", ctypes.c_double)]
+
+    @classmethod
+    def adapters(cls):
+        """Hardware adapters as (name, luid string, dedicated bytes), biggest dedicated memory first."""
+        import uuid
+        guid = (ctypes.c_ubyte * 16).from_buffer_copy(uuid.UUID("770aae78-f26f-4dba-a829-253c83d1b387").bytes_le)
+        factory = ctypes.c_void_p()
+        if ctypes.WinDLL("dxgi").CreateDXGIFactory1(ctypes.byref(guid), ctypes.byref(factory)) != 0:
+            return []
+
+        def vcall(obj, idx, *args, argtypes=()):
+            vtbl = ctypes.cast(obj, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+            return ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, *argtypes)(vtbl[idx])(obj, *args)
+        found, i = [], 0
+        while True:
+            ad = ctypes.c_void_p()
+            if vcall(factory, 12, i, ctypes.byref(ad), argtypes=(ctypes.c_uint, ctypes.c_void_p)) != 0:  # EnumAdapters1
+                break
+            d = cls._Desc()
+            if vcall(ad, 10, ctypes.byref(d), argtypes=(ctypes.c_void_p,)) == 0 and not d.Flags & 2:  # GetDesc1, skip software
+                found.append((d.Description, f"luid_0x{d.LuidHigh & 0xFFFFFFFF:08x}_0x{d.LuidLow:08x}",
+                              d.DedicatedVideoMemory))
+            vcall(ad, 2)  # Release
+            i += 1
+        vcall(factory, 2)
+        return sorted(found, key=lambda a: -a[2])
+
+    def __init__(self):
+        ads = self.adapters()
+        if not ads:
+            raise OSError("no GPU adapters found")
+        self.name, self.luid, self.total = ads[0]  # the adapter with the most dedicated memory
+        self.pdh = ctypes.WinDLL("pdh.dll")
+        self.pdh.PdhGetFormattedCounterArrayW.restype = ctypes.c_long
+        self.q = ctypes.c_void_p()
+        self.eng, self.mem = ctypes.c_void_p(), ctypes.c_void_p()
+        if (self.pdh.PdhOpenQueryW(None, None, ctypes.byref(self.q)) != 0 or
+                self.pdh.PdhAddEnglishCounterW(self.q, "\\GPU Engine(*)\\Utilization Percentage", None,
+                                               ctypes.byref(self.eng)) != 0 or
+                self.pdh.PdhAddEnglishCounterW(self.q, "\\GPU Adapter Memory(*)\\Dedicated Usage", None,
+                                               ctypes.byref(self.mem)) != 0):
+            raise OSError("GPU performance counters unavailable")
+        self.pdh.PdhCollectQueryData(self.q)
+
+    def _array(self, counter):
+        size, count = ctypes.c_ulong(0), ctypes.c_ulong(0)
+        self.pdh.PdhGetFormattedCounterArrayW(counter, 0x200 | 0x8000, ctypes.byref(size), ctypes.byref(count), None)
+        if not size.value:
+            return []
+        buf = ctypes.create_string_buffer(size.value)
+        if self.pdh.PdhGetFormattedCounterArrayW(counter, 0x200 | 0x8000, ctypes.byref(size), ctypes.byref(count),
+                                                 buf) != 0:
+            return []
+        items = ctypes.cast(buf, ctypes.POINTER(self._Item))
+        return [(items[i].name or "", items[i].value) for i in range(count.value) if items[i].status in (0, 1)]
+
+    def read(self):
+        self.pdh.PdhCollectQueryData(self.q)
+        engines = {}  # engine type -> summed utilisation across processes (Task Manager's method)
+        for name, v in self._array(self.eng):
+            n = name.lower()
+            if self.luid in n and "engtype_" in n:
+                kind = n.rsplit("engtype_", 1)[1]
+                engines[kind] = engines.get(kind, 0.0) + v
+        used = next((v for name, v in self._array(self.mem) if self.luid in name.lower()), None)
+        return {"name": self.name, "util": min(100.0, max(engines.values(), default=0.0)), "temp": None,
+                "mem_used": used / 2**20 if used is not None else None, "mem_total": self.total / 2**20 or None,
+                "power": None, "power_limit": None, "clock": None}
 
 
 class GPUPoller(threading.Thread):
@@ -553,12 +641,67 @@ class SensorPoller(threading.Thread):
     CPU_KEYS = ("core (tctl/tdie)", "cpu package", "tctl/tdie", "tdie", "tctl", "package",
                 "core max", "core average")
 
+    GROUPS = ("Temperatures", "Fans", "Powers", "Voltages", "Clocks", "Load", "Controls", "Data", "SmallData",
+              "Throughput", "Currents", "Energy", "Factors", "Levels", "Frequencies", "Timing")
+
     def __init__(self, url):
         super().__init__(daemon=True)
         self.url = url
         self.cpu_temp = None
         self.ok = False
+        self.tree = []  # [{"name", "kind", "groups": {group: [(sensor, value, unit, min, max)]}}]
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # localhost: no proxy
+
+    @staticmethod
+    def _split(v):
+        m = re.match(r"\s*(-?[\d.,]+)\s*(.*)", v or "")
+        if not m:
+            return None, ""
+        try:
+            return float(m.group(1).replace(",", ".")), m.group(2).strip()
+        except ValueError:
+            return None, ""
+
+    @classmethod
+    def parse_tree(cls, root):
+        """Every sensor, grouped by hardware (CPU, motherboard, GPU, drives...) and type."""
+        hardware = []
+
+        def walk(node, hw, group, depth):
+            text = node.get("Text") or ""
+            kids = node.get("Children") or []
+            if not kids and node.get("Value") and hw is not None and group:
+                v, unit = cls._split(node["Value"])
+                if v is not None:
+                    hw["groups"].setdefault(group, []).append(
+                        (text, v, unit, cls._split(node.get("Min"))[0], cls._split(node.get("Max"))[0]))
+                return
+            if text in cls.GROUPS:
+                group = text
+            elif depth >= 2 and kids:  # a hardware item (depth 0 = root, 1 = the computer)
+                img = (node.get("ImageURL") or "").lower()
+                kind = os.path.splitext(os.path.basename(img))[0] or "chip"
+                hw = {"name": text, "kind": kind, "groups": {}}
+                hardware.append(hw)
+                group = None
+            for k in kids:
+                walk(k, hw, group, depth + 1)
+        walk(root, None, None, 0)
+        return [h for h in hardware if h["groups"]]
+
+    def find(self, kinds, group, prefer=()):
+        """First sensor value of a type on matching hardware, preferring names containing `prefer` words."""
+        for hw in self.tree:
+            if hw["kind"] not in kinds:
+                continue
+            rows = hw["groups"].get(group) or []
+            for word in prefer:
+                for name, v, *_ in rows:
+                    if word in name.lower():
+                        return v
+            if rows:
+                return rows[0][1]
+        return None
 
     @staticmethod
     def _num(v):
@@ -589,12 +732,68 @@ class SensorPoller(threading.Thread):
         while True:
             try:
                 with self.opener.open(self.url, timeout=0.8) as r:
-                    self.cpu_temp = self.parse(json.load(r))
-                self.ok = self.cpu_temp is not None
+                    data = json.load(r)
+                self.cpu_temp = self.parse(data)
+                self.tree = self.parse_tree(data)
+                self.ok = bool(self.tree)
                 time.sleep(2)
             except Exception:
-                self.ok, self.cpu_temp = False, None
+                self.ok, self.cpu_temp, self.tree = False, None, []
                 time.sleep(10)  # not running: check again occasionally
+
+
+class History:
+    """Longer history for the History tab: every second for the last hour, plus 10-second
+    averages for the whole session (up to 24 h). About 1 MB of memory at most."""
+
+    KEYS = ("cpu", "cpu_temp", "gpu", "gpu_temp", "gpu_power", "ram", "down", "up")
+    RANGES = {"10m": 600, "1h": 3600, "session": None}
+    POINTS = 600  # a chart never draws more than this many points
+
+    def __init__(self, start=None):
+        self.start = start or time.time()
+        self.fine = deque(maxlen=3600)
+        self.coarse = deque(maxlen=8640)
+        self._acc = []
+
+    @staticmethod
+    def _avg(rows):
+        out = []
+        for col in zip(*rows):
+            vals = [v for v in col if v is not None]
+            out.append(sum(vals) / len(vals) if vals else None)
+        return tuple(out)
+
+    def add(self, t, vals):
+        self.fine.append((t, tuple(vals)))
+        self._acc.append(tuple(vals))
+        if len(self._acc) >= 10:
+            self.coarse.append((t, self._avg(self._acc)))
+            self._acc = []
+
+    def series(self, rng):
+        """[(time, values)] for a range, averaged down to at most POINTS points."""
+        span = self.RANGES[rng]
+        if span:
+            rows = list(self.fine)[-span:]
+        else:  # whole session: 10 s averages, plus the partly filled current bucket
+            rows = list(self.coarse)
+            if self._acc and self.fine:
+                rows.append((self.fine[-1][0], self._avg(self._acc)))
+        k = max(1, -(-len(rows) // self.POINTS))
+        if k == 1:
+            return rows
+        return [(rows[min(i + k, len(rows)) - 1][0], self._avg([r[1] for r in rows[i:i + k]]))
+                for i in range(0, len(rows), k)]
+
+
+TEMP_F = False  # display temperatures in Fahrenheit (settings); stored and compared in Celsius
+
+
+def fmt_temp(c, digits=0):
+    if c is None:
+        return "N/A"
+    return f"{c * 9 / 5 + 32:.{digits}f} °F" if TEMP_F else f"{c:.{digits}f} °C"
 
 
 class Recorder:
@@ -630,6 +829,11 @@ class Recorder:
         self.f = open(self.path, "w", newline="", encoding="utf-8")
         self.f.write(self.COLS + "\n")
         self.t0 = time.monotonic()
+        self.rows = 0
+        self.acc = {k: [0.0, 0, None] for k in self.SUMMARY_KEYS}  # sum, count, peak
+        self.net = [0.0, 0.0]  # bytes received / sent while recording
+
+    SUMMARY_KEYS = ("cpu", "cpu_temp", "gpu", "gpu_temp", "gpu_power", "ram")
 
     def write(self, s):
         g = s.gpu or {}
@@ -640,11 +844,180 @@ class Recorder:
                f(s.dread, 0), f(s.dwrite, 0))
         self.f.write(",".join(row) + "\n")
         self.f.flush()
+        self.rows += 1
+        for k, v in zip(self.SUMMARY_KEYS, (s.cpu, s.cpu_temp, g.get("util"), g.get("temp"), g.get("power"),
+                                            s.vm.percent)):
+            if v is not None:
+                a = self.acc[k]
+                a[0] += v
+                a[1] += 1
+                a[2] = v if a[2] is None else max(a[2], v)
+        self.net[0] += s.down
+        self.net[1] += s.up
 
     def stop(self):
-        if self.f:
-            self.f.close()
-            self.f = None
+        """Close the log. Returns a summary of the session (averages and peaks), or None."""
+        if not self.f:
+            return None
+        self.f.close()
+        self.f = None
+        stats = {k: ((a[0] / a[1]) if a[1] else None, a[2]) for k, a in self.acc.items()}
+        return {"duration": time.monotonic() - self.t0, "rows": self.rows, "path": self.path, "stats": stats,
+                "down": self.net[0], "up": self.net[1]}
+
+
+class Tray:
+    """Notification-area icon: live readings in the tooltip, a right-click menu, and Windows
+    notifications for alerts. Built directly on Shell_NotifyIcon, so no extra packages."""
+
+    WM_TRAY = 0x8001  # WM_APP + 1
+
+    class NID(ctypes.Structure):  # NOTIFYICONDATAW
+        _fields_ = [("cbSize", ctypes.c_uint32), ("hWnd", ctypes.c_void_p), ("uID", ctypes.c_uint32),
+                    ("uFlags", ctypes.c_uint32), ("uCallbackMessage", ctypes.c_uint32), ("hIcon", ctypes.c_void_p),
+                    ("szTip", ctypes.c_wchar * 128), ("dwState", ctypes.c_uint32), ("dwStateMask", ctypes.c_uint32),
+                    ("szInfo", ctypes.c_wchar * 256), ("uVersion", ctypes.c_uint32),
+                    ("szInfoTitle", ctypes.c_wchar * 64), ("dwInfoFlags", ctypes.c_uint32),
+                    ("guidItem", ctypes.c_ubyte * 16), ("hBalloonIcon", ctypes.c_void_p)]
+
+    def __init__(self, icon_path, on_event):
+        u32, k32 = ctypes.windll.user32, ctypes.windll.kernel32
+        self.u32, self.on_event = u32, on_event
+        self.shell = ctypes.windll.shell32
+        self.shell.Shell_NotifyIconW.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
+        u32.DefWindowProcW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
+        u32.DefWindowProcW.restype = ctypes.c_ssize_t
+        u32.CreateWindowExW.restype = ctypes.c_void_p
+        u32.CreateWindowExW.argtypes = [ctypes.c_uint, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint] + \
+            [ctypes.c_int] * 4 + [ctypes.c_void_p] * 4
+        u32.LoadImageW.restype = ctypes.c_void_p
+        u32.LoadImageW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint, ctypes.c_int, ctypes.c_int,
+                                   ctypes.c_uint]
+        u32.CreatePopupMenu.restype = ctypes.c_void_p
+        u32.AppendMenuW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_wchar_p]
+        u32.TrackPopupMenu.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                       ctypes.c_void_p, ctypes.c_void_p]
+        u32.DestroyMenu.argtypes = [ctypes.c_void_p]
+        u32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+        u32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
+        u32.DestroyWindow.argtypes = [ctypes.c_void_p]
+        k32.GetModuleHandleW.restype = ctypes.c_void_p
+        WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t,
+                                     ctypes.c_ssize_t)
+
+        class WNDCLASS(ctypes.Structure):
+            _fields_ = [("style", ctypes.c_uint), ("lpfnWndProc", WNDPROC), ("cbClsExtra", ctypes.c_int),
+                        ("cbWndExtra", ctypes.c_int), ("hInstance", ctypes.c_void_p), ("hIcon", ctypes.c_void_p),
+                        ("hCursor", ctypes.c_void_p), ("hbrBackground", ctypes.c_void_p),
+                        ("lpszMenuName", ctypes.c_wchar_p), ("lpszClassName", ctypes.c_wchar_p)]
+        self._proc = WNDPROC(self._wndproc)  # keep a reference, or Windows calls freed memory
+        hinst = k32.GetModuleHandleW(None)
+        cls_name = f"PULSETray{os.getpid()}"
+        wc = WNDCLASS(0, self._proc, 0, 0, hinst, None, None, None, None, cls_name)
+        u32.RegisterClassW(ctypes.byref(wc))
+        # a hidden normal window (not message-only) so it hears "TaskbarCreated" after Explorer restarts
+        self.hwnd = u32.CreateWindowExW(0, cls_name, "PULSE tray", 0, 0, 0, 0, 0, None, None, hinst, None)
+        if not self.hwnd:
+            raise OSError("tray window failed")
+        self.taskbar_created = u32.RegisterWindowMessageW("TaskbarCreated")
+        size = u32.GetSystemMetrics(49)  # SM_CXSMICON
+        self.icon = u32.LoadImageW(None, icon_path, 1, size, size, 0x10) if os.path.exists(icon_path) else None
+        self.tip_text = "PULSE"
+        if not self._shell(0, 0x1 | 0x2 | 0x4):  # NIM_ADD with MESSAGE | ICON | TIP
+            raise OSError("tray icon failed")
+
+    def _nid(self, flags):
+        n = self.NID()
+        n.cbSize = ctypes.sizeof(self.NID)
+        n.hWnd, n.uID, n.uFlags = self.hwnd, 1, flags
+        n.uCallbackMessage, n.hIcon = self.WM_TRAY, self.icon
+        n.szTip = self.tip_text[:127]
+        return n
+
+    def _shell(self, msg, flags, nid=None):
+        return bool(self.shell.Shell_NotifyIconW(msg, ctypes.byref(nid or self._nid(flags))))
+
+    def _wndproc(self, hwnd, msg, wparam, lparam):
+        try:
+            if msg == self.WM_TRAY:
+                ev = lparam & 0xFFFF
+                if ev == 0x202:  # WM_LBUTTONUP
+                    self.on_event("left")
+                elif ev in (0x205, 0x7B):  # WM_RBUTTONUP, WM_CONTEXTMENU
+                    self.on_event("menu")
+                return 0
+            if msg == self.taskbar_created:  # Explorer restarted: put the icon back
+                self._shell(0, 0x1 | 0x2 | 0x4)
+                return 0
+        except Exception:
+            pass
+        return self.u32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    def tip(self, text):
+        if text != self.tip_text:
+            self.tip_text = text
+            self._shell(1, 0x4)  # NIM_MODIFY, NIF_TIP
+
+    def notify(self, title, text):
+        """Windows notification (shown as a toast on Windows 10/11)."""
+        n = self._nid(0x10)  # NIF_INFO
+        n.szInfoTitle, n.szInfo = title[:63], text[:255]
+        n.dwInfoFlags = 0x2 | 0x80  # NIIF_WARNING | NIIF_RESPECT_QUIET_TIME
+        return self._shell(1, 0, n)
+
+    def menu(self, items):
+        """items: (id, label, checked) or None for a separator. Returns the chosen id or 0."""
+        class POINT(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+        m = self.u32.CreatePopupMenu()
+        for it in items:
+            if it is None:
+                self.u32.AppendMenuW(m, 0x800, 0, None)  # MF_SEPARATOR
+            else:
+                self.u32.AppendMenuW(m, 0x8 if it[2] else 0, it[0], it[1])  # MF_CHECKED
+        pt = POINT()
+        self.u32.GetCursorPos(ctypes.byref(pt))
+        self.u32.SetForegroundWindow(self.hwnd)  # so the menu closes when clicking elsewhere
+        cmd = self.u32.TrackPopupMenu(m, 0x100 | 0x2 | 0x20, pt.x, pt.y, 0, self.hwnd, None)  # RETURNCMD
+        self.u32.PostMessageW(self.hwnd, 0, 0, 0)
+        self.u32.DestroyMenu(m)
+        return cmd
+
+    def remove(self):
+        self._shell(2, 0)  # NIM_DELETE
+        self.u32.DestroyWindow(self.hwnd)
+
+
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def autostart_command():
+    """How Windows should launch PULSE at sign-in (hidden in the tray)."""
+    if getattr(sys, "frozen", False):  # PULSE.exe
+        return f'"{sys.executable}" --tray'
+    pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    return f'"{pyw if os.path.exists(pyw) else sys.executable}" "{os.path.abspath(__file__)}" --tray'
+
+
+def get_autostart():
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            return bool(winreg.QueryValueEx(k, "PULSE")[0])
+    except OSError:
+        return False
+
+
+def set_autostart(on):
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+        if on:
+            winreg.SetValueEx(k, "PULSE", 0, winreg.REG_SZ, autostart_command())
+        else:
+            try:
+                winreg.DeleteValue(k, "PULSE")
+            except FileNotFoundError:
+                pass
 
 
 # ---------------------------------------------------------------- settings
@@ -654,6 +1027,13 @@ DEFAULTS = {
     "tab": "overview", "pinned": False, "mini": False, "proc_sort": "cpu",
     "splash": True,  # startup screen while sensors warm up (or launch with --no-splash)
     "theme": "pulse",  # pulse, synthwave, terminal, nord, ember, glacier, graphite, daylight
+    "temp_unit": "C",  # C or F
+    "ui_scale": 1.0,  # extra UI size on top of Windows display scaling (0.8 - 2.0)
+    "fps": 30,  # animation frame rate: 30 (smooth) or 15 (eco)
+    "history_range": "10m",  # 10m, 1h or session
+    "tray": True,  # show a tray icon (live readings in its tooltip, menu, alert notifications)
+    "minimize_to_tray": False,  # minimising hides PULSE to the tray instead of the taskbar
+    "notifications": True,  # Windows notifications for new alerts
     "lhm_url": "http://localhost:8085/data.json",
     # alert limits; an alert fires after 3 consecutive seconds at or above the limit
     "alerts": {"cpu_load": 95, "cpu_temp": 90, "gpu_temp": 83, "ram": 90, "vram": 95, "disk": 95},
@@ -757,14 +1137,22 @@ class Stats:
         self._t = time.monotonic()  # monotonic: immune to system clock changes
         psutil.cpu_percent(percpu=True)
         self.clock = CpuClock()
+        self.history = History()
         self.gpu = None
         self.gpu_poller = None
-        try:
+        self.generic = None
+        try:  # NVIDIA: full detail from the driver
             self.nvml = NVML()
+            self.gpu_source = "nvml"
         except Exception:
             self.nvml = None
-            self.gpu_poller = GPUPoller()
-            self.gpu_poller.start()
+            try:  # any GPU: utilisation + memory from Windows' counters
+                self.generic = GenericGPU()
+                self.gpu_source = "generic"
+            except Exception:
+                self.gpu_poller = GPUPoller()
+                self.gpu_poller.start()
+                self.gpu_source = "nvidia-smi"
         self._t -= 1.0  # first frame samples immediately
 
     @staticmethod
@@ -809,14 +1197,23 @@ class Stats:
         self.disks = sp.disks
         self.nproc = sp.nproc
 
-        if self.nvml:
-            try:
+        try:
+            if self.nvml:
                 self.gpu = self.nvml.read()
-            except Exception:
-                self.gpu = None
-        else:
-            self.gpu = self.gpu_poller.data
+            elif self.generic:
+                self.gpu = self.generic.read()
+                if self.sensors.ok:  # fill in what Windows' counters don't have
+                    kinds = ("ati", "amd", "intel", "nvidia", "gpu")
+                    self.gpu["temp"] = self.sensors.find(kinds, "Temperatures", ("core", "gpu", "edge"))
+                    self.gpu["power"] = self.sensors.find(kinds, "Powers", ("package", "total", "gpu"))
+                    self.gpu["clock"] = self.sensors.find(kinds, "Clocks", ("core", "gpu"))
+            else:
+                self.gpu = self.gpu_poller.data
+        except Exception:
+            self.gpu = None
         g = self.gpu or {}
+        self.history.add(time.time(), (self.cpu, self.cpu_temp, g.get("util"), g.get("temp"), g.get("power"),
+                                       self.vm.percent, self.down, self.up))
         self.gpu_hist.append(g.get("util") or 0)
         pl = g.get("power_limit") or 1
         mt = g.get("mem_total") or 1
@@ -928,6 +1325,48 @@ class DemoProcs:
         self.rows = rows
 
 
+class DemoSensors:
+    """Stands in for SensorPoller (LibreHardwareMonitor) with a simulated sensor tree."""
+
+    ok = True
+    url = "demo"
+
+    def __init__(self):
+        self.tree = []
+        self.cpu_temp = None
+
+    def find(self, kinds, group, prefer=()):
+        return None
+
+    def step(self, t, L, cpu_t, gpu_t, gpu_p):
+        w = lambda a, f, p=0: a * math.sin(t * f + p)  # noqa: E731
+        cpu_fan = 780 + 620 * L + w(30, 0.4)
+        self.cpu_temp = cpu_t
+        self.tree = [
+            {"name": "AMD Ryzen 7 7800X3D", "kind": "cpu", "groups": {
+                "Temperatures": [("Core (Tctl/Tdie)", cpu_t, "°C", 38.1, 82.4), ("CCD1 (Tdie)", cpu_t - 4 + w(1, 0.7), "°C", 35.0, 78.9)],
+                "Powers": [("Package", 38 + 52 * L + w(4, 0.9), "W", 21.4, 98.6), ("Core", 24 + 40 * L + w(3, 1.1), "W", 9.8, 71.2)],
+                "Voltages": [("Core (SVI3 TFN)", 1.12 + 0.06 * L + w(0.01, 2.1), "V", 0.92, 1.26)]}},
+            {"name": "ASRock B650I Lightning WiFi", "kind": "mainboard", "groups": {
+                "Temperatures": [("Motherboard", 34 + 4 * L + w(0.5, 0.05), "°C", 31.0, 39.5),
+                                 ("VRM MOS", 41 + 15 * L + w(1, 0.08), "°C", 36.0, 61.0),
+                                 ("Chipset", 52 + 6 * L + w(0.6, 0.04), "°C", 47.0, 59.0)],
+                "Fans": [("CPU Fan", cpu_fan, "RPM", 610.0, 1590.0), ("Chassis Fan #1", 640 + 540 * L + w(20, 0.3), "RPM", 520.0, 1240.0),
+                         ("Chassis Fan #2", 620 + 520 * L + w(25, 0.35, 1), "RPM", 500.0, 1210.0)],
+                "Voltages": [("+12V", 12.07 + w(0.02, 1.3), "V", 12.0, 12.14), ("+5V", 5.02 + w(0.01, 1.1), "V", 4.98, 5.05),
+                             ("+3.3V", 3.31 + w(0.005, 0.9), "V", 3.29, 3.33)]}},
+            {"name": "NVIDIA GeForce RTX 4070 SUPER", "kind": "nvidia", "groups": {
+                "Temperatures": [("GPU Core", gpu_t, "°C", 31.0, 69.8), ("GPU Hot Spot", gpu_t + 11 + w(0.8, 0.6), "°C", 41.0, 82.1),
+                                 ("GPU Memory Junction", gpu_t + 8, "°C", 38.0, 76.0)],
+                "Fans": [("GPU Fan 1", 900 + 900 * L + w(25, 0.25), "RPM", 0.0, 1890.0), ("GPU Fan 2", 920 + 880 * L + w(25, 0.27, 2), "RPM", 0.0, 1870.0)],
+                "Powers": [("GPU Package", gpu_p, "W", 12.0, 214.0)]}},
+            {"name": "Samsung SSD 990 PRO 2TB", "kind": "hdd", "groups": {
+                "Temperatures": [("Composite", 46 + 5 * L + w(0.7, 0.06), "°C", 38.0, 55.0)]}},
+            {"name": "WD Black SN850X 4TB", "kind": "hdd", "groups": {
+                "Temperatures": [("Composite", 43 + 3 * L + w(0.5, 0.05, 1), "°C", 36.0, 51.0)]}},
+        ]
+
+
 class DemoStats:
     """Stands in for Stats: a simulated mid-game gaming PC."""
 
@@ -940,17 +1379,31 @@ class DemoStats:
             deque([0.0] * HIST, maxlen=HIST) for _ in range(5))
         self.gpu_rows = {k: deque([0.0] * HIST, maxlen=HIST) for k in ("UTIL", "TEMP", "POWER", "VRAM")}
         self.nproc = 284
-        t = time.monotonic()
+        self.gpu_source = "nvml"
+        t, wall = time.monotonic(), time.time()
         self.net = DemoNet()
         self.procs = DemoProcs(t)
-        for i in range(HIST):  # fill 60 s of history so graphs and heat maps start full
-            self._sample(t - (HIST - i))
+        self.sensors = DemoSensors()
+        self.history = History(start=wall - 7200)
+        for i in range(7200):  # a 2-hour session so far: fills the History tab and the 60 s graphs
+            self._sample(t - (7200 - i))
+            g = self.gpu
+            self.history.add(wall - (7200 - i), (self.cpu, self.cpu_temp, g["util"], g["temp"], g["power"],
+                                                 self.vm.percent, self.down, self.up))
         self._t = time.monotonic() - 1.0
+
+    @staticmethod
+    def _load(t):
+        """Session shape: playing, with a few minutes in menus every half hour."""
+        x = t % 1800
+        return 0.3 + 0.7 * min(1.0, max(0.0, abs(x - 75) / 30 - 2)) if x < 210 else 1.0
 
     def _sample(self, t):
         c = []
+        L = self._load(t)
         bases = (64, 38, 58, 21, 49, 17, 41, 13, 26, 11, 19, 9, 15, 8, 12, 7)  # a few busy game threads
         for i, base in enumerate(bases):
+            base *= L
             v = base + _wave(t, (base * 0.22, 0.6 + i * 0.07, i), (base * 0.1 + 2, 2.7 + i * 0.11, i * 2))
             c.append(min(100.0, max(1.0, v)))
         self.cores = c
@@ -959,7 +1412,7 @@ class DemoStats:
             hist.append(v)
         self.cpu_hist.append(self.cpu)
         self.freq = 4850 + _wave(t, (45, 0.9, 0), (20, 3.3, 1))
-        self.cpu_temp = 69 + _wave(t, (2.5, 0.21, 0), (0.8, 1.7, 1))
+        self.cpu_temp = 48 + 21 * L + _wave(t, (2.5, 0.21, 0), (0.8, 1.7, 1), (1.5, 0.003, 2))
         total = 32 * 2**30
         used = total * (0.56 + 0.02 * math.sin(t * 0.05))
         self.vm = SimpleNamespace(total=total, used=used, available=total - used, percent=used / total * 100)
@@ -973,13 +1426,15 @@ class DemoStats:
         tb = 2**40
         self.disks = [("C:", SimpleNamespace(total=1.82 * tb, used=0.76 * tb, percent=41.8)),
                       ("D:", SimpleNamespace(total=3.64 * tb, used=2.47 * tb, percent=67.9))]
-        util = 66 + _wave(t, (6, 0.5, 0), (3, 2.9, 1))
-        temp = 64 + _wave(t, (1.6, 0.17, 0), (0.6, 1.3, 2))
-        power = 151 + _wave(t, (9, 0.6, 1), (4, 3.1, 0))
+        util = 66 * L + _wave(t, (6, 0.5, 0), (3, 2.9, 1))
+        temp = 42 + 22 * L + _wave(t, (1.6, 0.17, 0), (0.6, 1.3, 2), (1.2, 0.002, 1))
+        power = 38 + 113 * L + _wave(t, (9, 0.6, 1), (4, 3.1, 0))
         mem_used = 8120 + _wave(t, (120, 0.09, 0))
         self.gpu = {"name": "NVIDIA GeForce RTX 4070 SUPER", "util": util, "temp": temp, "mem_used": mem_used,
                     "mem_total": 12282.0, "power": power, "power_limit": 220.0,
-                    "clock": 2715 + _wave(t, (35, 0.8, 1))}
+                    "clock": 2715 + _wave(t, (35, 0.8, 1)), "fan": 30 + 26 * L + _wave(t, (2, 0.3, 0)),
+                    "mem_clock": 10501.0, "pstate": 0 if L > 0.6 else 2}
+        self.sensors.step(t, L, self.cpu_temp, temp, power)
         self.gpu_hist.append(util)
         for key, val in (("UTIL", util), ("TEMP", (temp - 30) / 60 * 100), ("POWER", power / 220 * 100),
                          ("VRAM", mem_used / 12282 * 100)):
@@ -989,6 +1444,9 @@ class DemoStats:
         self._t = time.monotonic()
         self._sample(self._t)
         self.procs.step(self._t)
+        g = self.gpu
+        self.history.add(time.time(), (self.cpu, self.cpu_temp, g["util"], g["temp"], g["power"],
+                                       self.vm.percent, self.down, self.up))
 
 
 # ---------------------------------------------------------------- drawing
@@ -1009,7 +1467,8 @@ class Splash:
     KEY = "#010203"  # colour made transparent, so the card can have rounded corners
     W, H = 460, 330
 
-    def __init__(self, root, cx, cy):
+    def __init__(self, root, cx, cy, scale=1.0):
+        self.S = S = scale  # drawn in design units, then scaled to real pixels
         self.top = top = tk.Toplevel(root)
         top.overrideredirect(True)
         top.attributes("-topmost", True)
@@ -1018,13 +1477,16 @@ class Splash:
         except tk.TclError:
             pass
         top.configure(bg=self.KEY)
-        top.geometry(f"{self.W}x{self.H}+{int(cx - self.W / 2)}+{int(cy - self.H / 2)}")
-        self.cv = tk.Canvas(top, width=self.W, height=self.H, bg=self.KEY, highlightthickness=0)
+        w, h = int(self.W * S), int(self.H * S)
+        top.geometry(f"{w}x{h}+{int(cx - w / 2)}+{int(cy - h / 2)}")
+        self.cv = tk.Canvas(top, width=w, height=h, bg=self.KEY, highlightthickness=0)
         self.cv.pack()
         self.progress = self.shown = 0.0
         self.alive = True
         self.logo = None
         self._draw()
+        if S != 1:
+            self.cv.scale("all", 0, 0, S, S)
         self._tick()
 
     @staticmethod
@@ -1041,6 +1503,10 @@ class Splash:
             cv.create_oval(lx - r, ly - r, lx + r, ly + r, outline="", fill=blend(VIOLET, BG, 0.015 + i * 0.011))
         try:
             self.logo = tk.PhotoImage(file=LOGO_PATH)
+            if self.S >= 1.2:  # enlarge the 128 px logo by the nearest simple fraction (e.g. 3/2)
+                from fractions import Fraction
+                fr = Fraction(self.S).limit_denominator(4)
+                self.logo = self.logo.zoom(fr.numerator).subsample(fr.denominator)
             cv.create_image(lx, ly, image=self.logo)
         except tk.TclError:  # logo file missing: draw the crescent with two discs
             cv.create_oval(lx - 46, ly - 46, lx + 46, ly + 46, fill=VIOLET, outline="")
@@ -1068,6 +1534,8 @@ class Splash:
         if fw > 2:
             hx = self.bx + fw
             cv.create_oval(hx - 3, self.by - 1, hx + 3, self.by + 5, fill=TEXT, outline="", tags="bar")
+        if self.S != 1:
+            cv.scale("bar", 0, 0, self.S, self.S)
         self.top.after(16, self._tick)
 
     def set(self, status, progress):
@@ -1087,17 +1555,29 @@ class Splash:
 
 
 class App:
-    MIN_FULL = (1040, 680)
+    MIN_FULL = (1140, 720)
     # accent is the palette name, looked up at draw time so it follows the theme
-    TABS = (("overview", "Overview", "CYAN"), ("network", "Network", "AMBER"), ("processes", "Processes", "VIOLET"))
+    TABS = (("overview", "Overview", "CYAN"), ("network", "Network", "AMBER"), ("processes", "Processes", "VIOLET"),
+            ("history", "History", "LIME"), ("sensors", "Sensors", "MAGENTA"))
 
     def __init__(self):
+        global TEMP_F
         self.cfg = load_settings()
         self.cfg["theme"] = apply_theme(self.cfg["theme"])  # before anything is drawn (incl. the splash)
+        TEMP_F = self.cfg["temp_unit"] == "F"
+        self.frame_ms = 1000 // (15 if self.cfg["fps"] == 15 else 30)
+        self.hidden_start = "--tray" in sys.argv and self.cfg["tray"]  # Start with Windows: wait in the tray
         try:  # own taskbar identity, so Windows shows PULSE's icon instead of grouping it under Python
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("PULSE.HardwareMonitor")
         except Exception:
             pass
+        try:  # sharp on high-DPI screens: draw at the real resolution instead of being stretched by Windows
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            try:
+                ctypes.windll.user32.SetProcessDPIAware()
+            except Exception:
+                pass
         self.root = tk.Tk()
         self.root.withdraw()  # stays hidden until loaded; the startup screen shows meanwhile
         self.root.title("PULSE  -  Hardware Monitor")
@@ -1106,8 +1586,13 @@ class App:
                 self.root.iconbitmap(default=ICON_PATH)  # window corner, taskbar and Alt+Tab
             except tk.TclError:
                 pass
-        self.root.minsize(*self.MIN_FULL)
-        geom = safe_geometry(self.cfg["geometry"], "1100x760")
+        self.dpi = self.root.winfo_fpixels("1i") / 96  # Windows display scaling (1.0 = 100 %)
+        self.tk_scaling = float(self.root.tk.call("tk", "scaling"))
+        self._fonts = {}
+        self._moons = {}
+        self.S = 1.0
+        self.apply_scale()
+        geom = safe_geometry(self.cfg["geometry"], f"{int(1240 * self.S)}x{int(800 * self.S)}")
         self.root.geometry(geom)
         self.root.configure(bg=BG)
         self.hwnd = None
@@ -1120,8 +1605,6 @@ class App:
         self.boot = time.time() - DEMO_UPTIME if DEMO else psutil.boot_time()
         self.host = DEMO_HOST if DEMO else f"{platform.node()}  ·  {platform.system()} {platform.release()}"
         self.eased = {}
-        self._fonts = {}
-        self._moons = {}
         self._slider_static = False
         self.imgs = []
         self.anim_calls = []
@@ -1138,15 +1621,21 @@ class App:
         self.hits = []  # clickable regions: (x0, y0, x1, y1, action)
         self.cv.bind("<Button-1>", self.on_click)
         self.cv.bind("<Motion>", self.on_motion)
+        self.cv.bind("<Leave>", self.on_leave)
         for i, n in enumerate(names):
             self.root.bind(str(i + 1), lambda e, n=n: self.set_tab(n))
         self.root.bind("<Control-Tab>", lambda e: self.cycle_tab())
         for key, fn in (("t", self.toggle_pin), ("m", self.toggle_mini), ("l", self.toggle_rec),
-                        ("p", self.toggle_picker)):
+                        ("p", self.toggle_picker), ("s", self.toggle_settings)):
             self.root.bind(key, lambda e, fn=fn: fn())
             self.root.bind(key.upper(), lambda e, fn=fn: fn())
-        self.root.bind("<Escape>", lambda e: self.close_picker())
+        self.root.bind("<Escape>", lambda e: self.close_overlays())
         self.picker_open = False
+        self.settings_open = False
+        self.summary = None  # session summary card after a recording stops
+        self.hover_x = None  # mouse position over the History charts
+        self.hist_charts = []
+        self.tray = None
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         # modes
         self.pinned = False
@@ -1167,9 +1656,9 @@ class App:
         self._dismissed = set()
         # startup: splash screen + step-by-step loader (keeps the splash animating)
         self.splash = None
-        if self.cfg["splash"] and "--no-splash" not in sys.argv:
+        if self.cfg["splash"] and "--no-splash" not in sys.argv and not self.hidden_start:
             try:
-                self.splash = Splash(self.root, *self._splash_center(geom))
+                self.splash = Splash(self.root, *self._splash_center(geom), self.S)
             except tk.TclError:
                 self.splash = None
         self._t_start = time.monotonic()
@@ -1204,6 +1693,13 @@ class App:
         self.root.after(15, self._run_loader)
 
     def _show_main(self, alpha):
+        if self.cfg["tray"]:
+            self.set_tray(True)
+        if self.hidden_start and self.tray:  # started with Windows: keep sampling, stay in the tray
+            self.root.attributes("-alpha", 1.0)
+            self.set_pin(self.cfg["pinned"])
+            self.frame()
+            return
         self.root.attributes("-alpha", alpha)
         self.root.deiconify()
         if self.cfg["maximized"]:
@@ -1214,11 +1710,112 @@ class App:
             self.toggle_mini()
         self.frame()
 
+    # ---- scaling (Windows display scaling x the UI size setting)
+    def apply_scale(self):
+        """Everything is laid out in 'design' units and scaled to real pixels when drawn."""
+        u = min(2.0, max(0.8, float(self.cfg["ui_scale"])))
+        self.S = self.dpi * u
+        self.root.tk.call("tk", "scaling", self.tk_scaling * u)  # fonts follow
+        self._fonts = {}
+        self.root.minsize(int(self.MIN_FULL[0] * self.S), int(self.MIN_FULL[1] * self.S))
+
+    def px(self, v):
+        """A line width in real pixels."""
+        return max(1, round(v * self.S))
+
+    # ---- tray
+    def set_tray(self, on):
+        self.cfg["tray"] = on
+        if on and not self.tray:
+            try:
+                self.tray = Tray(ICON_PATH, lambda ev: self.root.after(0, self.on_tray, ev))
+            except Exception:
+                self.tray = None
+        elif not on and self.tray:
+            self.tray.remove()
+            self.tray = None
+            if self.root.state() == "withdrawn":
+                self.show_window()
+
+    def window_hidden(self):
+        return self.root.state() in ("withdrawn", "iconic")
+
+    def show_window(self):
+        self.root.deiconify()
+        if self.root.state() == "iconic":
+            self.root.state("normal")
+        self.root.lift()
+        try:
+            self.root.focus_force()
+        except tk.TclError:
+            pass
+        self._size = None
+        self.root.after(60, self._refresh_frame)
+
+    def hide_to_tray(self):
+        if self.tray:
+            self.root.withdraw()
+
+    def on_tray(self, ev):
+        if ev == "left":
+            self.show_window()
+            return
+        hidden = self.window_hidden()
+        auto = get_autostart()
+        items = [(1, "Show PULSE" if hidden else "Hide to tray", False),
+                 (2, "Mini overlay", self.mini), None,
+                 (3, "Start with Windows", auto),
+                 (4, "Minimise to tray", self.cfg["minimize_to_tray"]),
+                 (5, "Alert notifications", self.cfg["notifications"]), None,
+                 (6, "Settings…", False), (9, "Exit PULSE", False)]
+        cmd = self.tray.menu(items) if self.tray else 0
+        if cmd == 1:
+            self.show_window() if hidden else self.hide_to_tray()
+        elif cmd == 2:
+            if hidden:
+                self.show_window()
+            self.toggle_mini()
+        elif cmd == 3:
+            self.set_autostart(not auto)
+        elif cmd == 4:
+            self.set_cfg("minimize_to_tray", not self.cfg["minimize_to_tray"])
+        elif cmd == 5:
+            self.set_cfg("notifications", not self.cfg["notifications"])
+        elif cmd == 6:
+            self.show_window()
+            if self.mini:
+                self.toggle_mini()
+            self.settings_open = True
+        elif cmd == 9:
+            self.on_close()
+
+    def set_autostart(self, on):
+        try:
+            set_autostart(on)
+        except OSError as e:
+            self.rec_error = f"Couldn't change Start with Windows: {e.strerror or e}"
+        self._size = None
+
+    def set_cfg(self, key, value):
+        self.cfg[key] = value
+        save_settings(self.cfg)
+        self._size = None
+
+    def tray_tip(self):
+        s, g = self.s, self.s.gpu or {}
+        parts = [f"CPU {s.cpu:.0f}%" + (f" {fmt_temp(s.cpu_temp)}" if s.cpu_temp is not None else "")]
+        if g:
+            parts.append(f"GPU {g.get('util') or 0:.0f}%" + (f" {fmt_temp(g['temp'])}" if g.get("temp") is not None else ""))
+        parts.append(f"RAM {s.vm.percent:.0f}%")
+        return "PULSE\n" + "  ·  ".join(parts) + (f"\n⚠ {len(self.alerts)} alert(s)" if self.alerts else "")
+
     def _load_steps(self):
         """Generator: each yield hands control back to Tk (status, progress) so the splash keeps moving."""
         if not self.splash:  # no startup screen: open straight away
             self.s = DemoStats() if DEMO else Stats(self.cfg["lhm_url"])
             self._show_main(0.0)
+            if self.hidden_start and self.tray:
+                return
             yield None
             self._refresh_frame()  # appear one frame later, with the title bar styled
             return
@@ -1264,14 +1861,24 @@ class App:
         return None
 
     def on_click(self, e):
-        action = self._hit_at(e.x, e.y)
+        action = self._hit_at(e.x / self.S, e.y / self.S)  # hit regions are in unscaled layout units
         if action:
             action()
 
     def on_motion(self, e):
-        want = "hand2" if self._hit_at(e.x, e.y) else ""
+        x, y = e.x / self.S, e.y / self.S
+        want = "hand2" if self._hit_at(x, y) else ""
         if self.cv.cget("cursor") != want:
             self.cv.configure(cursor=want)
+        if self.tab == "history":
+            self.hover_x = (x, y)
+            self.draw_hover()
+
+    def close_overlays(self):
+        if self.picker_open or self.settings_open or self.summary:
+            self.picker_open = self.settings_open = False
+            self.summary = None
+            self._size = None
 
     def set_tab(self, name):
         if name != self.tab:
@@ -1372,12 +1979,12 @@ class App:
                 self.root.state("normal")
             self.full_geom = self.root.geometry()
             self.mini = True
-            self.root.minsize(300, 190)
-            self.root.geometry(safe_geometry(self.cfg["mini_geometry"], "380x236"))
+            self.root.minsize(int(300 * self.S), int(190 * self.S))
+            self.root.geometry(safe_geometry(self.cfg["mini_geometry"], f"{int(380 * self.S)}x{int(236 * self.S)}"))
         else:
             self.cfg["mini_geometry"] = self.root.geometry()
             self.mini = False
-            self.root.minsize(*self.MIN_FULL)
+            self.root.minsize(int(self.MIN_FULL[0] * self.S), int(self.MIN_FULL[1] * self.S))
             self.root.geometry(self.full_geom or "1100x760")
         self.root.attributes("-topmost", self.pinned or self.mini)  # mini floats on top
         self.root.after_idle(self._dark_titlebar)  # after Tk applies the new geometry
@@ -1385,7 +1992,9 @@ class App:
 
     def toggle_rec(self):
         if self.recorder.active:
-            self.recorder.stop()
+            summary = self.recorder.stop()
+            if summary and summary["rows"]:
+                self.summary = summary  # session summary card
         else:
             try:
                 self.recorder.start()
@@ -1407,6 +2016,9 @@ class App:
             cfg["geometry"] = self.root.geometry()
         save_settings(cfg)
         self.recorder.stop()
+        if self.tray:
+            self.tray.remove()
+            self.tray = None
         self.root.destroy()
 
     def flash_taskbar(self):
@@ -1426,11 +2038,11 @@ class App:
         checks = [("cpu_load", "cpu_load", f"CPU load {s.cpu:.0f}%", s.cpu),
                   ("ram", "ram", f"RAM {s.vm.percent:.0f}% used", s.vm.percent)]
         if s.cpu_temp is not None:
-            checks.append(("cpu_temp", "cpu_temp", f"CPU temp {s.cpu_temp:.0f} °C", s.cpu_temp))
+            checks.append(("cpu_temp", "cpu_temp", f"CPU temp {fmt_temp(s.cpu_temp)}", s.cpu_temp))
         g = s.gpu
         if g:
             if g.get("temp") is not None:
-                checks.append(("gpu_temp", "gpu_temp", f"GPU temp {g['temp']:.0f} °C", g["temp"]))
+                checks.append(("gpu_temp", "gpu_temp", f"GPU temp {fmt_temp(g['temp'])}", g["temp"]))
             if g.get("mem_used") is not None and g.get("mem_total"):
                 v = g["mem_used"] / g["mem_total"] * 100
                 checks.append(("vram", "vram", f"VRAM {v:.0f}% used", v))
@@ -1446,8 +2058,15 @@ class App:
             if n >= 3:  # sustained, not a one-second spike
                 active.append(f"{text}   ·   limit {limit:g}")
                 keys.add(key)
-        if keys - self._alerted and self.root.focus_displayof() is None:
+        new = keys - self._alerted
+        unseen = self.window_hidden() or self.root.focus_displayof() is None
+        if new and unseen:
             self.flash_taskbar()
+            if self.tray and self.cfg["notifications"]:  # Windows notification
+                self.tray.notify(f"PULSE  ·  {len(new)} new alert{'s' if len(new) != 1 else ''}",
+                                 "\n".join(t.replace("   ·   ", " · ") for t in active[:3]))
+        if self.tray:
+            self.tray.tip(self.tray_tip())
         self._alerted = keys
         self._dismissed &= keys  # a cleared alert can pop up again next time
         self.alerts = active
@@ -1466,10 +2085,11 @@ class App:
         if f is None:
             f = self._fonts[key] = tkfont.Font(root=self.root, family=family, size=size,
                                                weight="bold" if bold else "normal")
-        return f.measure(s)
+        return f.measure(s) / self.S  # in design units, like the rest of the layout
 
     def moon_image(self, size):
         """The crescent logo in the current theme's colours, on the header's card colour."""
+        size = max(8, round(size * self.S))  # rendered at real pixel size
         key = (size, THEME)
         img = self._moons.get(key)
         if img is None:
@@ -1499,7 +2119,9 @@ class App:
         everything that changed, so animating it on the main canvas would stretch that
         rectangle over the whole window every frame."""
         self.dot_cv.configure(bg=CARD)
-        self.dot_cv.place(x=x - 14, y=y - 14)
+        d = round(28 * self.S)
+        self.dot_cv.configure(width=d, height=d)
+        self.dot_cv.place(x=(x - 14) * self.S, y=(y - 14) * self.S)
         self._dot_on = True
 
     def tick_dot(self):
@@ -1508,8 +2130,10 @@ class App:
         r = 3.5 + 7 * ph
         d = self.dot_cv
         d.delete("all")
-        d.create_oval(14 - r, 14 - r, 14 + r, 14 + r, outline=blend(CYAN, CARD, 1 - ph), width=2)
-        d.create_oval(10.5, 10.5, 17.5, 17.5, fill=CYAN, outline="")
+        S = self.S
+        d.create_oval((14 - r) * S, (14 - r) * S, (14 + r) * S, (14 + r) * S, outline=blend(CYAN, CARD, 1 - ph),
+                      width=self.px(2))
+        d.create_oval(10.5 * S, 10.5 * S, 17.5 * S, 17.5 * S, fill=CYAN, outline="")
 
     @animated
     def tab_slider(self, x, y, w, h, color):
@@ -1564,7 +2188,8 @@ class App:
         segs = [("◐  THEME", self.picker_open, VIOLET, self.toggle_picker),
                 (f"●  {el // 60}:{el % 60:02d}" if rec else "●  REC", rec, HOT, self.toggle_rec),
                 ("PIN", self.pinned, CYAN, self.toggle_pin),
-                ("MINI", False, TEXT, self.toggle_mini)]
+                ("MINI", False, TEXT, self.toggle_mini),
+                ("⚙", self.settings_open, TEXT, self.toggle_settings)]
         widths = [self.measure(s[0], 8, True) + 26 for s in segs]
         bh = 30
         tb_w = sum(widths) + 4
@@ -1580,7 +2205,7 @@ class App:
                 self.c.create_line(x + w, cy - 7, x + w, cy + 7, fill=CARD_EDGE)
             x += w
         # tabs: segmented control placed in the free space between brand and toolbar
-        tabs = [(name, title.upper(), globals()[acc], self.measure(title.upper(), 9, True) + 58)
+        tabs = [(name, title.upper(), globals()[acc], self.measure(title.upper(), 9, True) + 44)
                 for name, title, acc in self.TABS]
         total = sum(t[3] for t in tabs) + 4
         host_x = left_end + 16
@@ -1604,9 +2229,9 @@ class App:
         self.c.extra = ("tabtext",)  # the sliding highlight is kept just beneath these
         for x, name, title, acc, w, i in spots:
             active = name == self.tab
-            self.c.create_oval(x + 14, cy - 3, x + 20, cy + 3, fill=acc if active else MUTED, outline="")
-            self.text(x + 28, cy, title, 9, TEXT if active else MUTED, True)
-            self.text(x + w - 12, cy, str(i + 1), 7, MUTED, False, "e")
+            self.c.create_oval(x + 11, cy - 3, x + 17, cy + 3, fill=acc if active else MUTED, outline="")
+            self.text(x + 23, cy, title, 9, TEXT if active else MUTED, True)
+            self.text(x + w - 10, cy, str(i + 1), 7, MUTED, False, "e")
             self.add_hit(x, cy - th / 2, x + w, cy + th / 2, lambda n=name: self.set_tab(n))
         self.c.extra = ()
 
@@ -1623,9 +2248,11 @@ class App:
 
     def _dark_titlebar(self):
         try:
-            if self.hwnd is None:
+            if not self.hwnd:
                 self.root.update()  # window must exist before its handle can be read
-                self.hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id())
+                self.hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id()) or None
+                if not self.hwnd:  # not shown yet (e.g. started in the tray): style it later
+                    return
             hwnd = self.hwnd
             dwm = ctypes.windll.dwmapi.DwmSetWindowAttribute
             dark = ctypes.byref(ctypes.c_int(1 if THEMES[THEME]["dark"] else 0))  # light theme -> light title bar
@@ -1664,7 +2291,7 @@ class App:
 
     @animated
     def ring(self, key, cx, cy, r, val, color, big, small=""):
-        w = max(8, r // 6)
+        w = self.px(max(8, r // 6))  # line widths aren't changed by canvas scaling, so scale them here
         self.c.cur = "a"
         val = self.ease(key, val)
         self.c.create_arc(cx - r, cy - r, cx + r, cy + r, start=0, extent=359.9,
@@ -1712,7 +2339,7 @@ class App:
         flat = [c for p in out for c in p]
         self.c.create_polygon([x, y + h] + flat + [out[-1][0], y + h],
                               fill=blend(color, bg, 0.18), outline="")
-        self.c.create_line(flat, fill=color, width=2, smooth=True, splinesteps=2)
+        self.c.create_line(flat, fill=color, width=self.px(2), smooth=True, splinesteps=2)
         ex, ey = out[-1]
         self.c.create_oval(ex - 3, ey - 3, ex + 3, ey + 3, fill=color, outline="")
         self.c.cur = "s"
@@ -1722,8 +2349,9 @@ class App:
         nr = len(rows)
         if not nr or self.c.mode == "a":  # static layer: only built when a new sample arrives
             return
-        gw = max(HIST, int(w - gutter))
-        zy = max(1, int(h // nr))
+        S = self.S  # the image is built at real pixel size; its position is in design units
+        gw = max(HIST, int((w - gutter) * S))
+        zy = max(1, int(h * S // nr))
         # build the image at its final width (column px -> sample), then stretch rows vertically
         ns = len(rows[0])  # samples per row
         cols = [px * ns // gw for px in range(gw)]
@@ -1736,10 +2364,10 @@ class App:
         img.put(" ".join(rowstr))
         big = img.zoom(1, zy)
         self.imgs += [img, big]  # keep references alive
-        self.c.create_image(x + w - gw, y, image=big, anchor="nw")
+        self.c.create_image(x + w - gw / S, y, image=big, anchor="nw")
         if labels:
             for r, name in enumerate(labels):
-                self.text(x, y + r * zy + zy / 2, name, 7, MUTED, True)
+                self.text(x, y + (r * zy + zy / 2) / S, name, 7, MUTED, True)
 
     def heat_legend(self, right, y):
         n, w = 20, 70
@@ -1766,7 +2394,7 @@ class App:
         if t is None:  # needs LibreHardwareMonitor's web server
             self.stat(rx + rw * 0.36, y + 56, "TEMP", "N/A", MUTED)
         else:
-            self.stat(rx + rw * 0.36, y + 56, "TEMP", f"{t:.0f} °C", HOT if t >= 90 else WARN if t >= 80 else TEXT)
+            self.stat(rx + rw * 0.36, y + 56, "TEMP", fmt_temp(t), HOT if t >= 90 else WARN if t >= 80 else TEXT)
         self.stat(rx + rw * 0.68, y + 56, "THREADS", str(len(s.cores)))
         body = h - 108 - 22 - 24
         sh = max(30, int(body * 0.36))
@@ -1780,10 +2408,10 @@ class App:
 
     def draw_gpu(self, x, y, w, h):
         g = self.s.gpu
-        name = g["name"].replace("NVIDIA ", "") if g else "No NVIDIA GPU detected"
+        name = g["name"].replace("NVIDIA ", "") if g else "No GPU detected"
         self.card(x, y, w, h, MAGENTA, "GPU", name)
         if not g:
-            self.text(x + w / 2, y + h / 2, "nvidia-smi unavailable", 11, MUTED, anchor="center")
+            self.text(x + w / 2, y + h / 2, "GPU readings unavailable", 11, MUTED, anchor="center")
             return
         util = g["util"] or 0
         col = load_color(util, MAGENTA)
@@ -1792,16 +2420,21 @@ class App:
         self.ring("gpu", cx, cy, r, util, col, f"{util:.0f}%", "UTILISATION")
         rx = cx + r + 34
         rw = x + w - 24 - rx
-        t = g["temp"] or 0
-        tcol = HOT if t >= 83 else WARN if t >= 75 else TEXT
-        self.stat(rx, y + 56, "TEMP", f"{t:.0f} °C", tcol)
-        self.stat(rx + rw * 0.36, y + 56, "POWER", f"{(g['power'] or 0):.0f} W")
-        self.stat(rx + rw * 0.68, y + 56, "CLOCK", f"{(g['clock'] or 0):.0f} MHz")
+        t = g["temp"]  # None on AMD/Intel without LibreHardwareMonitor
+        tcol = MUTED if t is None else HOT if t >= 83 else WARN if t >= 75 else TEXT
+        self.stat(rx, y + 56, "TEMP", fmt_temp(t), tcol)
+        p, clk = g.get("power"), g.get("clock")
+        self.stat(rx + rw * 0.36, y + 56, "POWER", "N/A" if p is None else f"{p:.0f} W", MUTED if p is None else TEXT)
+        self.stat(rx + rw * 0.68, y + 56, "CLOCK", "N/A" if clk is None else f"{clk:.0f} MHz",
+                  MUTED if clk is None else TEXT)
         sh = max(40, h - 108 - 24 - 62 - 24)
-        self.label(rx, y + 102, "GPU HEAT  ·  60 S  ·  TEMP 30-90 °C")
+        lo, hi = (30, 90) if not TEMP_F else (86, 194)
+        self.label(rx, y + 102, f"GPU HEAT  ·  60 S  ·  TEMP {lo}-{hi} °{'F' if TEMP_F else 'C'}")
         self.heat_legend(rx + rw, y + 102)
-        self.heat(rx, y + 114, rw, sh - 6, list(self.s.gpu_rows.values()),
-                  labels=list(self.s.gpu_rows.keys()), gutter=44)
+        avail = {"UTIL": True, "TEMP": t is not None, "POWER": p is not None and bool(g.get("power_limit")),
+                 "VRAM": g.get("mem_used") is not None}
+        keys = [k for k in self.s.gpu_rows if avail[k]]  # only rows this GPU actually reports
+        self.heat(rx, y + 114, rw, sh - 6, [self.s.gpu_rows[k] for k in keys], labels=keys, gutter=44)
         # VRAM
         by = y + 108 + sh + 24
         used, tot = g["mem_used"] or 0, g["mem_total"] or 1
@@ -1899,22 +2532,24 @@ class App:
 
     def draw_wave_card(self, x, y, w, h):
         self.card(x, y, w, h, AMBER, "Traffic waveform")
-        z = 8                                    # one "pixel" = 8x8 screen px (6 lit + 2 gap)
+        zp = max(4, round(8 * self.S))           # one "pixel" = 8x8 screen px at 100 % (6 lit + 2 gap)
+        z = zp / self.S                          # the same cell in design units
         ix, iw = x + 24, w - 48
         iy, ih = y + 52, h - 52 - 34
         cols = min(int(iw // z), WAVE_N)
         R = max(2, (int(ih // z) - 1) // 2)      # cells per half; +1 row for the centre axis
         gw, gh = cols * z, (2 * R + 1) * z
-        ox, oy = ix + (iw - gw) // 2, iy + (ih - gh) // 2
-        self.wave_geom = (ox, oy, cols, R, z, x + w - 24, y + 28)
+        ox, oy = round(ix + (iw - gw) / 2), round(iy + (ih - gh) / 2)
+        self.wave_geom = (ox, oy, cols, R, zp, x + w - 24, y + 28)
         self.draw_wave()
         # grid gaps drawn over the image give the LED-matrix look (static, above the image)
+        lw = self.px(2)
         for c in range(1, cols):
             gx = ox + c * z
-            self.c.create_line(gx, oy, gx, oy + gh, fill=CARD, width=2, tags="wgrid")
+            self.c.create_line(gx, oy, gx, oy + gh, fill=CARD, width=lw, tags="wgrid")
         for r in range(1, 2 * R + 1):
             gy = oy + r * z
-            self.c.create_line(ox, gy, ox + gw, gy, fill=CARD, width=2, tags="wgrid")
+            self.c.create_line(ox, gy, ox + gw, gy, fill=CARD, width=lw, tags="wgrid")
         ly = oy + gh + 18
         self.text(ox, ly, f"−{cols / 10:.0f} S", 8, MUTED, True)
         self.text(ox + gw, ly, "NOW", 8, MUTED, True, "e")
@@ -2053,11 +2688,275 @@ class App:
         for i, (name, cpu, mem, count, _, _) in enumerate(rows):
             cy = ry0 + i * rh + rh / 2
             if i:  # row gaps over the heat strip
-                self.c.create_line(heat_x, ry0 + i * rh, heat_x + heat_w, ry0 + i * rh, fill=CARD, width=4)
+                self.c.create_line(heat_x, ry0 + i * rh, heat_x + heat_w, ry0 + i * rh, fill=CARD, width=self.px(4))
             self.text(name_x, cy, name if len(name) <= 30 else name[:29] + "…", 10, TEXT, True)
             self.text(cpu_r, cy, f"{cpu:.1f}%", 11, load_color(cpu, TEXT if cpu >= 1 else MUTED), False, "e", NUM)
             self.text(mem_r, cy, fmt_bytes(mem), 11, TEXT, False, "e", NUM)
             self.text(cnt_r, cy, str(count), 10, MUTED, False, "e", NUM)
+
+    # ---- history tab
+    HIST_CHARTS = (("CPU load", "cpu", "%", "CYAN"), ("GPU load", "gpu", "%", "MAGENTA"),
+                   ("CPU temperature", "cpu_temp", "temp", "CYAN"), ("GPU temperature", "gpu_temp", "temp", "MAGENTA"),
+                   ("Memory used", "ram", "%", "VIOLET"), ("Network", "net", "rate", "AMBER"))
+
+    def set_range(self, rng):
+        self.cfg["history_range"] = rng
+        self._size = None
+
+    def _hist_value(self, kind, v):
+        if v is None:
+            return None
+        return v * 9 / 5 + 32 if kind == "temp" and TEMP_F else v
+
+    def _hist_fmt(self, kind, v):
+        if v is None:
+            return "N/A"
+        if kind == "temp":
+            return f"{v:.0f}°{'F' if TEMP_F else 'C'}"
+        return fmt_bytes(v, True) if kind == "rate" else f"{v:.0f}%"
+
+    def draw_history(self, W, H):
+        s, pad, gap, top = self.s, 22, 16, 64
+        hist = s.history
+        rng = self.cfg["history_range"] if self.cfg["history_range"] in History.RANGES else "10m"
+        rows = hist.series(rng)
+        now = time.time()
+        span = History.RANGES[rng]
+        t0 = now - span if span else hist.start
+        t1 = max(now, t0 + 1)
+        # top strip: session info + range selector
+        self.rrect(pad, top, W - 2 * pad, 46, 14, CARD, CARD_EDGE)
+        self.c.create_oval(pad + 20, top + 20, pad + 26, top + 26, fill=LIME, outline="")
+        self.text(pad + 36, top + 23, "HISTORY", 10, TEXT, True)
+        dur = int(now - hist.start)
+        self.text(pad + 116, top + 23, f"session started {time.strftime('%H:%M', time.localtime(hist.start))}  ·  "
+                                       f"{dur // 3600} h {dur % 3600 // 60:02d} min  ·  hover a chart for exact values",
+                  8, MUTED)
+        x = W - pad - 14
+        for key, label in (("session", "SESSION"), ("1h", "1 HOUR"), ("10m", "10 MIN")):
+            w = self.measure(label, 8, True) + 26
+            x -= w
+            self.pill(x, top + 10, w, 26, label, key == rng, LIME, lambda k=key: self.set_range(k))
+            x -= 6
+        # 2 x 3 chart grid
+        y0 = top + 46 + gap
+        cw, ch = (W - 2 * pad - gap) / 2, (H - pad - y0 - 2 * gap) / 3
+        self.hist_charts = []
+        for i, (title, key, kind, acc) in enumerate(self.HIST_CHARTS):
+            cx, cy = pad + (i % 2) * (cw + gap), y0 + (i // 2) * (ch + gap)
+            self._chart(cx, cy, cw, ch, title, key, kind, globals()[acc], rows, t0, t1, rng)
+
+    def _chart(self, x, y, w, h, title, key, kind, color, rows, t0, t1, rng):
+        self.rrect(x, y, w, h, 14, CARD, CARD_EDGE)
+        self.c.create_oval(x + 18, y + 19, x + 24, y + 25, fill=color, outline="")
+        self.text(x + 32, y + 22, title.upper(), 9, TEXT, True)
+        keys = ("down", "up") if key == "net" else (key,)
+        cols = [History.KEYS.index(k) for k in keys]
+        series = [[(t, self._hist_value(kind, v[c])) for t, v in rows] for c in cols]
+        vals = [v for ser in series for _, v in ser if v is not None]
+        px0, py0 = x + 58, y + 40
+        pw, ph = w - 58 - 18, h - 40 - 26
+        if not vals:
+            msg = "No data  ·  needs LibreHardwareMonitor (see Sensors tab)" if kind == "temp" else "No data yet"
+            self.text(x + w / 2, y + h / 2 + 8, msg, 9, MUTED, anchor="center")
+            self.hist_charts.append(None)
+            return
+        cur = [ser[-1][1] for ser in series]
+        main = [v for _, v in series[0] if v is not None]
+        stats = (f"now {self._hist_fmt(kind, cur[0])}   ·   avg {self._hist_fmt(kind, sum(main) / len(main))}"
+                 f"   ·   peak {self._hist_fmt(kind, max(main))}") if main else ""
+        if key == "net":
+            stats = f"▼ {fmt_bytes(cur[0] or 0, True)}   ▲ {fmt_bytes(cur[1] or 0, True)}   ·   peak ▼ {fmt_bytes(max(main), True)}"
+        self.text(x + w - 18, y + 22, stats, 8, MUTED, anchor="e")
+        if kind == "%":
+            lo, hi = 0.0, 100.0
+        elif kind == "temp":
+            lo, hi = math.floor((min(vals) - 4) / 10) * 10, math.ceil((max(vals) + 4) / 10) * 10
+        else:
+            lo, hi = 0.0, max(max(vals) * 1.15, 64 * 1024)
+        for j in range(5):  # grid + y labels
+            gy = py0 + ph * j / 4
+            self.c.create_line(px0, gy, px0 + pw, gy, fill=GRID)
+            v = hi - (hi - lo) * j / 4
+            lab = fmt_bytes(v, True) if kind == "rate" else f"{v:.0f}"
+            self.text(px0 - 8, gy, lab, 7, MUTED, anchor="e")
+        span = t1 - t0
+        for j, frac in enumerate((0, 0.5, 1)):  # x labels
+            tx = px0 + pw * frac
+            if j == 2:
+                lab = "now"
+            elif rng == "session":
+                lab = time.strftime("%H:%M", time.localtime(t0 + span * frac))
+            else:
+                lab = f"−{(span * (1 - frac)) / 60:.0f} min"
+            self.text(tx, py0 + ph + 13, lab, 7, MUTED, anchor="w" if j == 0 else "e" if j == 2 else "center")
+        tx = lambda t: px0 + pw * min(1, max(0, (t - t0) / span))  # noqa: E731
+        ty = lambda v: py0 + ph - ph * min(1, max(0, (v - lo) / (hi - lo)))  # noqa: E731
+        palette = (color, CYAN if color != CYAN else MAGENTA)
+        for k, ser in enumerate(series):
+            seg = []
+            for t, v in ser + [(None, None)]:
+                if v is None:  # gaps (sensor missing) break the line
+                    if len(seg) >= 4:
+                        if k == 0:
+                            self.c.create_polygon([seg[0], py0 + ph] + seg + [seg[-2], py0 + ph],
+                                                  fill=blend(palette[k], CARD, 0.16), outline="")
+                        self.c.create_line(seg, fill=palette[k], width=self.px(2))
+                    seg = []
+                else:
+                    seg += [tx(t), ty(v)]
+        self.hist_charts.append((px0, py0, pw, ph, series, kind, t0, span, lo, hi, palette))
+
+    def on_leave(self, e):
+        self.hover_x = None
+        self.cv.delete("hover")
+
+    def draw_hover(self):
+        """Crosshair synced across all history charts at the mouse's time position."""
+        self.cv.delete("hover")
+        if self.tab != "history" or self.hover_x is None or self.mini or self.picker_open or self.settings_open:
+            return
+        hx, hy = self.hover_x
+        target = next((c for c in self.hist_charts if c and c[0] <= hx <= c[0] + c[2] and c[1] <= hy <= c[1] + c[3]),
+                      None)
+        if not target:
+            return
+        frac = (hx - target[0]) / target[2]
+        cur, self.c.cur, self.c.mode = (self.c.cur, self.c.mode), "hover", "both"
+        for chart in self.hist_charts:
+            if not chart:
+                continue
+            px0, py0, pw, ph, series, kind, t0, span, lo, hi, palette = chart
+            t = t0 + span * frac
+            lx = px0 + pw * frac
+            self.c.create_line(lx, py0, lx, py0 + ph, fill=MUTED, dash=(2, 3))
+            labels = []
+            for k, ser in enumerate(series):
+                pts = [(abs(tt - t), v) for tt, v in ser if v is not None]
+                if not pts:
+                    continue
+                d, v = min(pts)
+                if d > span / 40 + 2:  # nothing recorded at that moment
+                    continue
+                vy = py0 + ph - ph * min(1, max(0, (v - lo) / (hi - lo)))
+                self.c.create_oval(lx - 4, vy - 4, lx + 4, vy + 4, fill=palette[k], outline=CARD, width=2)
+                labels.append((("▼ " if k == 0 else "▲ ") if len(series) > 1 else "") + self._hist_fmt(kind, v))
+            if labels:
+                txt = "   ".join(labels) + "   ·   " + time.strftime("%H:%M:%S", time.localtime(t))
+                tw = self.measure(txt, 8, True) + 20
+                bx = min(max(lx - tw / 2, px0), px0 + pw - tw)
+                self.rrect(bx, py0 + 4, tw, 22, 11, TRACK, blend(palette[0], TRACK, 0.5))
+                self.text(bx + tw / 2, py0 + 15, txt, 8, TEXT, True, "center")
+        self.c.cur, self.c.mode = cur
+        if self.S != 1:
+            self.cv.scale("hover", 0, 0, self.S, self.S)
+
+    # ---- sensors tab
+    KIND_COLORS = {"cpu": "CYAN", "mainboard": "LIME", "chip": "LIME", "nvidia": "MAGENTA", "ati": "MAGENTA",
+                   "amd": "MAGENTA", "intel": "MAGENTA", "hdd": "AMBER", "ram": "VIOLET", "nic": "AMBER"}
+    SENSOR_GROUPS = (("Temperatures", "Temperatures"), ("Fans", "Fans"), ("Powers", "Power"),
+                     ("Voltages", "Voltages"), ("Controls", "Fan control"))
+
+    def _sensor_val(self, group, v, unit):
+        if group == "Temperatures":
+            return fmt_temp(v)
+        if group == "Fans":
+            return f"{v:,.0f} RPM"
+        if group == "Powers":
+            return f"{v:.1f} W"
+        if group == "Voltages":
+            return f"{v:.3f} V"
+        return f"{v:.0f} {unit}".strip()
+
+    def draw_sensors(self, W, H):
+        s, pad, gap, top = self.s, 22, 16, 64
+        sp = s.sensors
+        cards = []  # (title, accent, rows [(section) | (name, value text, bar 0-100 or None, bar colour, extra)])
+        if sp.ok:
+            for hw in sp.tree:
+                rows = []
+                for group, label in self.SENSOR_GROUPS:
+                    items = hw["groups"].get(group)
+                    if not items:
+                        continue
+                    rows.append((label,))
+                    top_rpm = max([mx or v for _, v, _, _, mx in items] + [1]) if group == "Fans" else 1
+                    for name, v, unit, mn, mx in items:
+                        bar = col = None
+                        if group == "Temperatures":
+                            bar, col = min(100, max(0, v)), heat_color(min(1, max(0, (v - 25) / 70)))
+                        elif group == "Fans":
+                            bar, col = v / top_rpm * 100, LIME
+                        elif group == "Controls":
+                            bar, col = v, LIME
+                        extra = f"max {self._sensor_val(group, mx, unit)}" if mx is not None else ""
+                        rows.append((name, self._sensor_val(group, v, unit), bar, col, extra))
+                cards.append((hw["name"], globals()[self.KIND_COLORS.get(hw["kind"], "MUTED")], rows))
+        g = s.gpu or {}
+        if s.gpu_source == "nvml" and g and not DEMO:  # NVIDIA driver details (always available)
+            rows = [("NVIDIA driver",)]
+            for name, val in (("Temperature", fmt_temp(g.get("temp"))),
+                              ("Fan", "N/A" if g.get("fan") is None else f"{g['fan']:.0f} %"),
+                              ("Core clock", "N/A" if g.get("clock") is None else f"{g['clock']:.0f} MHz"),
+                              ("Memory clock", "N/A" if g.get("mem_clock") is None else f"{g['mem_clock']:.0f} MHz"),
+                              ("Power", "N/A" if g.get("power") is None else
+                               f"{g['power']:.0f} of {g.get('power_limit') or 0:.0f} W"),
+                              ("Performance state", "N/A" if g.get("pstate") is None else f"P{g['pstate']}")):
+                bar = g["fan"] if name == "Fan" and g.get("fan") is not None else None
+                rows.append((name, val, bar, LIME, ""))
+            cards.insert(0, (g.get("name", "GPU"), MAGENTA, rows))
+        y = top
+        if not sp.ok:  # setup instructions
+            h = 150
+            self.rrect(pad, y, W - 2 * pad, h, 16, CARD, CARD_EDGE)
+            self.c.create_oval(pad + 20, y + 20, pad + 26, y + 26, fill=AMBER, outline="")
+            self.text(pad + 36, y + 23, "MORE SENSORS WITH LIBREHARDWAREMONITOR", 10, TEXT, True)
+            self.text(W - pad - 20, y + 23, f"looking for it at {sp.url}  ·  checks every 10 s", 8, MUTED, anchor="e")
+            for i, line in enumerate((
+                    "Windows doesn't share CPU temperatures, fan speeds, voltages or motherboard sensors with normal programs.",
+                    "1.  Download and run LibreHardwareMonitor (free, open source) as administrator.",
+                    "2.  In LibreHardwareMonitor: Options  →  Remote Web Server  →  Run   (default port 8085).",
+                    "3.  PULSE connects automatically: this tab fills with every sensor, and CPU temperature appears everywhere.")):
+                self.text(pad + 36, y + 56 + i * 22, line, 9, TEXT if i else MUTED)
+            y += h + gap
+        if not cards:
+            return
+        ncol = 3 if W >= 1250 else 2
+        colw = (W - 2 * pad - (ncol - 1) * gap) / ncol
+        heights = [y] * ncol
+        bottom = H - pad
+        for title, acc, rows in cards:
+            c = heights.index(min(heights))
+            cx, cy = pad + c * (colw + gap), heights[c]
+            fit = max(0, int((bottom - cy - 60) // 22))
+            shown = rows[:fit]
+            if len(rows) > fit and fit:
+                shown = rows[:fit - 1]
+            ch = 52 + len(shown) * 22 + (22 if len(shown) < len(rows) else 0) + 6
+            if fit < 2:
+                continue
+            self.rrect(cx, cy, colw, ch, 14, CARD, CARD_EDGE)
+            self.c.create_oval(cx + 18, cy + 19, cx + 24, cy + 25, fill=acc, outline="")
+            self.text(cx + 32, cy + 22, title if len(title) <= 34 else title[:33] + "…", 10, TEXT, True)
+            ry = cy + 52
+            for row in shown:
+                if len(row) == 1:
+                    self.label(cx + 20, ry, row[0])
+                else:
+                    name, val, bar, col, extra = row
+                    self.text(cx + 30, ry, name if len(name) <= 22 else name[:21] + "…", 9, TEXT)
+                    self.text(cx + colw - 20, ry, val, 10, TEXT, False, "e", NUM)
+                    if extra:
+                        self.text(cx + colw - 100, ry, extra, 7, MUTED, anchor="e")
+                    if bar is not None:
+                        bx, bw = cx + colw * 0.42, colw * 0.13
+                        self.rrect(bx, ry - 3, bw, 6, 3, TRACK)
+                        if bar > 0.5:
+                            self.rrect(bx, ry - 3, max(6, bw * min(bar, 100) / 100), 6, 3, col)
+                ry += 22
+            if len(shown) < len(rows):
+                self.text(cx + 30, ry, f"+ {len(rows) - len(shown)} more", 8, MUTED)
+            heights[c] = cy + ch + gap
 
     # ---- mini mode
     def layout_mini(self, W, H):
@@ -2070,11 +2969,13 @@ class App:
         self.pill(W - pad - 50, 8, 50, 22, "FULL", False, TEXT, self.toggle_mini)
         self.pill(W - pad - 50 - 6 - 44, 8, 44, 22, "PIN", self.pinned, CYAN, self.toggle_pin)
         g = s.gpu
-        cpu_d = f"{s.freq / 1000:.2f} GHz" + (f"  ·  {s.cpu_temp:.0f} °C" if s.cpu_temp is not None else "")
+        cpu_d = f"{s.freq / 1000:.2f} GHz" + (f"  ·  {fmt_temp(s.cpu_temp)}" if s.cpu_temp is not None else "")
         rows = [("CPU", CYAN, f"{s.cpu:.0f}%", cpu_d, s.cpu)]
         if g:
             u = g["util"] or 0
-            rows.append(("GPU", MAGENTA, f"{u:.0f}%", f"{(g['temp'] or 0):.0f} °C  ·  {(g['power'] or 0):.0f} W", u))
+            detail = "  ·  ".join(x for x in (fmt_temp(g["temp"]) if g.get("temp") is not None else "",
+                                              f"{g['power']:.0f} W" if g.get("power") is not None else "") if x)
+            rows.append(("GPU", MAGENTA, f"{u:.0f}%", detail, u))
         rows.append(("RAM", VIOLET, f"{s.vm.percent:.0f}%",
                      f"{s.vm.used / 2**30:.1f} / {s.vm.total / 2**30:.0f} GB", s.vm.percent))
         rows.append(("NET", AMBER, f"▼ {fmt_bytes(s.down, True)}", f"▲ {fmt_bytes(s.up, True)}", None))
@@ -2118,17 +3019,189 @@ class App:
         self.c.extra = ()
         self.add_hit(x, y, x + w, y + h, self.dismiss_alerts)
 
+    # ---- settings screen
+    LIMITS = (("cpu_load", "CPU load", "%"), ("cpu_temp", "CPU temperature", "temp"),
+              ("gpu_temp", "GPU temperature", "temp"), ("ram", "RAM used", "%"),
+              ("vram", "VRAM used", "%"), ("disk", "Drive full", "%"))
+
+    def toggle_settings(self):
+        if self.mini:
+            return
+        self.settings_open = not self.settings_open
+        self.picker_open = False
+        self._size = None
+
+    def adjust_limit(self, key, kind, step):
+        lim = self.cfg["alerts"]
+        if kind == "temp":
+            shown = lim[key] * 9 / 5 + 32 if TEMP_F else lim[key]
+            shown = round(shown) + step
+            c = (shown - 32) * 5 / 9 if TEMP_F else shown
+            lim[key] = round(min(110.0, max(40.0, c)), 2)
+        else:
+            lim[key] = min(100, max(10, round(lim[key] / 5) * 5 + step * 5))
+        self.set_cfg("alerts", lim)
+
+    def set_unit(self, unit):
+        global TEMP_F
+        TEMP_F = unit == "F"
+        self.set_cfg("temp_unit", unit)
+
+    def set_ui_scale(self, step):
+        self.cfg["ui_scale"] = round(min(2.0, max(0.8, self.cfg["ui_scale"] + step)), 2)
+        save_settings(self.cfg)
+        self.apply_scale()
+        self._moons = {}
+        self._size = None
+
+    def set_fps(self, fps):
+        self.frame_ms = 1000 // fps
+        self.set_cfg("fps", fps)
+
+    def reset_limits(self):
+        self.set_cfg("alerts", dict(DEFAULTS["alerts"]))
+
+    def toggle_switch(self, x, y, on, action):
+        """A small on/off switch."""
+        self.rrect(x, y, 40, 20, 10, blend(CYAN, TRACK, 0.55) if on else TRACK, CYAN if on else CARD_EDGE)
+        kx = x + 30 if on else x + 10
+        self.c.create_oval(kx - 7, y + 3, kx + 7, y + 17, fill=TEXT if on else MUTED, outline="")
+        self.add_hit(x - 4, y - 4, x + 44, y + 24, action)
+
+    def segmented(self, x, y, options, current, accent):
+        """Row of pill buttons; options = [(value, label, action)]."""
+        for value, label, action in options:
+            w = self.measure(label, 8, True) + 24
+            self.pill(x, y, w, 24, label, value == current, accent, action)
+            x += w + 6
+        return x
+
+    def draw_settings(self, W, H):
+        self.c.extra = ("overlay",)
+        self.c.create_rectangle(0, 0, W, H, fill=BG, stipple="gray50", outline="")
+        self.add_hit(0, 0, W, H, self.toggle_settings)  # click outside closes
+        pw, ph = min(W - 80, 900), 520
+        px, py = (W - pw) / 2, max(70, (H - ph) / 2)
+        self.rrect(px, py, pw, ph, 18, CARD, CARD_EDGE)
+        self.add_hit(px, py, px + pw, py + ph, lambda: None)
+        self.text(px + 26, py + 32, "SETTINGS", 11, TEXT, True)
+        self.text(px + 116, py + 32, "changes apply and save immediately  ·  S or Esc to close", 8, MUTED)
+        self.pill(px + pw - 26 - 64, py + 19, 64, 26, "DONE", True, TEXT, self.toggle_settings)
+        # left column: alert limits
+        lx, ly = px + 26, py + 74
+        self.label(lx, ly, "Alert limits  ·  alert after 3 s at or above")
+        for i, (key, name, kind) in enumerate(self.LIMITS):
+            ry = ly + 34 + i * 40
+            v = self.cfg["alerts"][key]
+            shown = (f"{v * 9 / 5 + 32:.0f} °F" if TEMP_F else f"{v:.0f} °C") if kind == "temp" else f"{v:.0f} %"
+            self.text(lx, ry, name, 10, TEXT)
+            self.pill(lx + 200, ry - 13, 28, 26, "−", False, TEXT, lambda k=key, t=kind: self.adjust_limit(k, t, -1))
+            self.text(lx + 268, ry, shown, 11, TEXT, False, "center", NUM)
+            self.pill(lx + 308, ry - 13, 28, 26, "+", False, TEXT, lambda k=key, t=kind: self.adjust_limit(k, t, 1))
+        self.pill(lx, ly + 34 + 6 * 40 - 4, 150, 26, "RESET ALERT LIMITS", False, TEXT, self.reset_limits)
+        # right column: display, tray & startup, sensors
+        rx = px + pw / 2 + 10
+        ry = py + 74
+        self.label(rx, ry, "Display")
+        rows = [("Temperature unit", lambda x, y: self.segmented(
+                    x, y - 12, [("C", "°C", lambda: self.set_unit("C")), ("F", "°F", lambda: self.set_unit("F"))],
+                    "F" if TEMP_F else "C", CYAN)),
+                ("UI size", lambda x, y: (self.pill(x, y - 12, 28, 24, "−", False, TEXT, lambda: self.set_ui_scale(-0.1)),
+                                          self.text(x + 64, y, f"{self.cfg['ui_scale'] * 100:.0f} %", 10, TEXT, False,
+                                                    "center", NUM),
+                                          self.pill(x + 100, y - 12, 28, 24, "+", False, TEXT,
+                                                    lambda: self.set_ui_scale(0.1)))),
+                ("Animation", lambda x, y: self.segmented(
+                    x, y - 12, [(30, "SMOOTH 30 FPS", lambda: self.set_fps(30)), (15, "ECO 15 FPS", lambda: self.set_fps(15))],
+                    1000 // self.frame_ms, CYAN)),
+                ("Colour theme", lambda x, y: self.pill(x, y - 12, 130, 24, f"◐  {THEMES[THEME]['name'].upper()}", True,
+                                                        VIOLET, lambda: (setattr(self, "settings_open", False),
+                                                                         self.toggle_picker())))]
+        for i, (name, widget) in enumerate(rows):
+            y = ry + 34 + i * 38
+            self.text(rx, y, name, 10, TEXT)
+            widget(rx + 170, y)
+        ry += 34 + len(rows) * 38 + 8
+        self.label(rx, ry, "Tray & startup")
+        toggles = [("Startup screen", self.cfg["splash"], lambda: self.set_cfg("splash", not self.cfg["splash"])),
+                   ("Tray icon", bool(self.tray), lambda: (self.set_tray(not self.tray), save_settings(self.cfg),
+                                                           setattr(self, "_size", None))),
+                   ("Minimise to tray", self.cfg["minimize_to_tray"],
+                    lambda: self.set_cfg("minimize_to_tray", not self.cfg["minimize_to_tray"])),
+                   ("Alert notifications", self.cfg["notifications"],
+                    lambda: self.set_cfg("notifications", not self.cfg["notifications"])),
+                   ("Start with Windows", get_autostart(), lambda: self.set_autostart(not get_autostart()))]
+        for i, (name, on, action) in enumerate(toggles):
+            y = ry + 30 + i * 32
+            self.text(rx, y, name, 10, TEXT)
+            self.toggle_switch(rx + 170, y - 10, on, action)
+        y = ry + 30 + len(toggles) * 32 + 8
+        sp = self.s.sensors
+        self.label(rx, y, "Sensors")
+        self.c.create_oval(rx, y + 21, rx + 8, y + 29, fill=LIME if sp.ok else MUTED, outline="")
+        self.text(rx + 16, y + 25, "LibreHardwareMonitor connected" if sp.ok else
+                  f"LibreHardwareMonitor not found  ·  {sp.url}", 9, TEXT if sp.ok else MUTED)
+        self.text(px + 26, py + ph - 24, f"PULSE {VERSION}  ·  settings file: {SETTINGS_PATH if not DEMO else '%APPDATA%'}",
+                  7, MUTED)
+        self.c.extra = ()
+
+    # ---- session summary (after a recording stops)
+    def open_log_folder(self):
+        try:
+            os.startfile(os.path.dirname(self.summary["path"]))
+        except (OSError, TypeError, KeyError):
+            pass
+
+    def draw_summary(self, W, H):
+        sm = self.summary
+        self.c.extra = ("overlay",)
+        self.c.create_rectangle(0, 0, W, H, fill=BG, stipple="gray50", outline="")
+        self.add_hit(0, 0, W, H, self.close_overlays)
+        pw, ph = 560, 400
+        px, py = (W - pw) / 2, (H - ph) / 2
+        self.rrect(px, py, pw, ph, 18, CARD, HOT)
+        self.add_hit(px, py, px + pw, py + ph, lambda: None)
+        self.c.create_oval(px + 26, py + 27, px + 34, py + 35, fill=HOT, outline="")
+        self.text(px + 44, py + 31, "RECORDING SAVED", 11, TEXT, True)
+        d = int(sm["duration"])
+        self.text(px + pw - 26, py + 31, f"{d // 3600}:{d % 3600 // 60:02d}:{d % 60:02d}  ·  {sm['rows']:,} samples",
+                  9, MUTED, anchor="e")
+        self.text(px + 26, py + 56, os.path.basename(sm["path"]), 9, MUTED)
+        self.label(px + 300, py + 92, "Average", anchor="e")
+        self.label(px + 420, py + 92, "Peak", anchor="e")
+        names = (("cpu", "CPU load", "%"), ("cpu_temp", "CPU temperature", "temp"), ("gpu", "GPU load", "%"),
+                 ("gpu_temp", "GPU temperature", "temp"), ("gpu_power", "GPU power", "W"), ("ram", "RAM used", "%"))
+        for i, (k, name, kind) in enumerate(names):
+            y = py + 120 + i * 30
+            avg, peak = sm["stats"][k]
+            f = (lambda v: fmt_temp(v)) if kind == "temp" else (lambda v, u=kind: "N/A" if v is None else
+                                                                 f"{v:.0f} %" if u == "%" else f"{v:.0f} W")
+            self.text(px + 26, y, name, 10, TEXT)
+            self.text(px + 300, y, f(avg), 11, TEXT if avg is not None else MUTED, False, "e", NUM)
+            self.text(px + 420, y, f(peak), 11, HOT if kind == "temp" and peak and peak >= 85 else TEXT, False, "e", NUM)
+        y = py + 120 + len(names) * 30
+        self.text(px + 26, y, "Network", 10, TEXT)
+        self.text(px + 420, y, f"▼ {fmt_bytes(sm['down'])}   ▲ {fmt_bytes(sm['up'])}", 10, TEXT, False, "e", NUM)
+        self.pill(px + pw - 26 - 80, py + ph - 46, 80, 28, "CLOSE", True, TEXT, self.close_overlays)
+        self.pill(px + pw - 26 - 80 - 10 - 130, py + ph - 46, 130, 28, "OPEN FOLDER", False, TEXT,
+                  self.open_log_folder)
+        self.c.extra = ()
+
     # ---- frame
     def frame(self):
         t0 = time.perf_counter()
         now = time.monotonic()
         self.dt = min(now - self._last_frame, 0.1)
         self._last_frame = now
-        iconic = self.root.state() == "iconic"
+        state = self.root.state()
+        if state == "iconic" and self.cfg["minimize_to_tray"] and self.tray:
+            self.root.withdraw()            # minimise to tray instead of the taskbar
+            state = "withdrawn"
+        iconic = state in ("iconic", "withdrawn")
         visible = not iconic and not self.mini
         self.s.net.set_fast(self.tab == "network" and visible)      # 10 Hz only while on screen
         self.s.procs.set_active(self.tab == "processes" and visible)
-        if iconic:                          # minimised: keep sampling, alerts and logging; skip drawing
+        if iconic:                          # minimised / in the tray: keep sampling, alerts and logging; skip drawing
             if now - self.s._t >= 1.0:
                 self.s.update()
                 self.after_sample()
@@ -2143,10 +3216,12 @@ class App:
             self.s.update()
             self.after_sample()
             full = True
-        W, H = self.cv.winfo_width(), self.cv.winfo_height()
-        if (W, H) != self._size:
-            self._size = (W, H)
+        S = self.S
+        PW, PH = self.cv.winfo_width(), self.cv.winfo_height()
+        if (PW, PH, S) != self._size:
+            self._size = (PW, PH, S)
             full = True
+        W, H = PW / S, PH / S  # layout happens in design units; scaled to real pixels below
         self.frac = min((now - self.s._t) / 1.0, 1.0)
         self.c.mode = "both" if full else "a"
         self.cv.delete("all" if full else "a")
@@ -2155,12 +3230,18 @@ class App:
             self.anim_calls = []
             self.wave_geom = None
             self.layout(W, H)
-            if not self._dot_on or self.picker_open:  # mini mode / picker open: hide the heartbeat
-                self._dot_on = False
+            if S != 1:
+                self.cv.scale("all", 0, 0, S, S)
+            if not self._dot_on or self.picker_open or self.settings_open or self.summary:
+                self._dot_on = False  # mini mode / overlay open: hide the heartbeat
                 self.dot_cv.place_forget()
+            if self.tab == "history":
+                self.draw_hover()
         else:
             for fn, a, k in self.anim_calls:
                 fn(self, *a, **k)
+            if S != 1:
+                self.cv.scale("a", 0, 0, S, S)
             if self.cv.find_withtag("slider&&a"):  # only while gliding
                 self.cv.tag_lower("slider&&a", "tabtext")  # highlight stays under the tab labels
             # waveform has its own layer, refreshed whenever a new 10 Hz sample lands
@@ -2168,11 +3249,14 @@ class App:
                 self.c.mode = "w"
                 self.cv.delete("w")
                 self.draw_wave()
+                if S != 1:
+                    self.cv.scale("w", 0, 0, S, S)
                 self.cv.tag_lower("w", "wgrid")  # keep the grid gaps on top
             self.cv.tag_raise("overlay")  # alert panel stays above redrawn graphs/bars
+            self.cv.tag_raise("hover")
         if self._dot_on:
             self.tick_dot()
-        self.root.after(max(1, int(30 - (time.perf_counter() - t0) * 1000)), self.frame)
+        self.root.after(max(1, int(self.frame_ms - (time.perf_counter() - t0) * 1000)), self.frame)
 
     def layout(self, W, H):
         self.hits = []
@@ -2185,9 +3269,17 @@ class App:
             self.draw_network(W, H)
         elif self.tab == "processes":
             self.draw_processes(W, H)
+        elif self.tab == "history":
+            self.draw_history(W, H)
+        elif self.tab == "sensors":
+            self.draw_sensors(W, H)
         else:
             self.draw_overview(W, H)
         self.draw_alerts(W, H)
+        if self.summary:
+            self.draw_summary(W, H)
+        if self.settings_open:
+            self.draw_settings(W, H)
         if self.picker_open:
             self.draw_picker(W, H)
 
