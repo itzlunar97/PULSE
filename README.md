@@ -187,3 +187,7 @@ PULSE is designed to stay out of the way of what you're actually doing.
 - A built-in viewer for recorded CSV logs
 - System tray icon
 - An in-app settings screen for alert limits
+
+## License
+
+PULSE is released under the [MIT License](LICENSE). You're free to use, modify and share it, including in your own projects, as long as the copyright notice is kept.
