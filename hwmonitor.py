@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import tkinter.font as tkfont
 from collections import deque
 from functools import lru_cache
 
@@ -950,6 +951,8 @@ class App:
         self.boot = psutil.boot_time()
         self.host = f"{platform.node()}  ·  {platform.system()} {platform.release()}"
         self.eased = {}
+        self._fonts = {}
+        self._moons = {}
         self.imgs = []
         self.anim_calls = []
         self.dt = 0.033
@@ -1286,47 +1289,141 @@ class App:
                 self.rec_error = "Logging stopped: couldn't write the file"
 
     # ---- header
-    def draw_tabs(self, W):
-        tw, th, gap = 122, 32, 6
-        x = W / 2 - (len(self.TABS) * tw + (len(self.TABS) - 1) * gap) / 2
-        y = 18
-        for i, (name, title, accent) in enumerate(self.TABS):
-            tx = x + i * (tw + gap)
+    def measure(self, s, size, bold=False, family=UI):
+        """Pixel width of text, so the header can be laid out without anything overlapping."""
+        key = (family, size, bold)
+        f = self._fonts.get(key)
+        if f is None:
+            f = self._fonts[key] = tkfont.Font(root=self.root, family=family, size=size,
+                                               weight="bold" if bold else "normal")
+        return f.measure(s)
+
+    def moon_image(self, size):
+        """The crescent logo in the current theme's colours, on the header's card colour."""
+        key = (size, THEME)
+        img = self._moons.get(key)
+        if img is None:
+            rgb = lambda h: tuple(int(h[i:i + 2], 16) for i in (1, 3, 5))  # noqa: E731
+            bg, ss, rows = rgb(CARD), 4, []
+            for y in range(size):
+                row = []
+                for x in range(size):
+                    r = g = b = n = 0
+                    for sy in range(ss):
+                        for sx in range(ss):
+                            u, v = (x + (sx + .5) / ss) / size, (y + (sy + .5) / ss) / size
+                            if (u - .46) ** 2 + (v - .54) ** 2 <= .44 ** 2 and (u - .64) ** 2 + (v - .37) ** 2 > .37 ** 2:
+                                c = rgb(ramp([CYAN, VIOLET, MAGENTA], min(1, max(0, (u * .45 + v * .55 - .2) / .65))))
+                                r += c[0]; g += c[1]; b += c[2]; n += 1
+                    k = n / (ss * ss)
+                    px = [round((r / n if n else 0) * k + bg[0] * (1 - k)), round((g / n if n else 0) * k + bg[1] * (1 - k)),
+                          round((b / n if n else 0) * k + bg[2] * (1 - k))]
+                    row.append("#%02x%02x%02x" % tuple(px))
+                rows.append("{" + " ".join(row) + "}")
+            img = self._moons[key] = tk.PhotoImage(width=size, height=size)
+            img.put(" ".join(rows))
+        return img
+
+    @animated
+    def live_dot(self, x, y, color):
+        """Heartbeat: a ring that expands and fades every 1.4 s."""
+        self.c.cur = "a"
+        ph = (time.monotonic() % 1.4) / 1.4
+        r = 3.5 + 7 * ph
+        self.c.create_oval(x - r, y - r, x + r, y + r, outline=blend(color, CARD, 1 - ph), width=2)
+        self.c.create_oval(x - 3.5, y - 3.5, x + 3.5, y + 3.5, fill=color, outline="")
+        self.c.cur = "s"
+
+    @animated
+    def tab_slider(self, x, y, w, h, color):
+        """Active-tab highlight that glides to the selected tab."""
+        self.c.cur, self.c.extra = "a", ("slider",)
+        ex, ew = self.ease("tab_x", x), self.ease("tab_w", w)
+        self.rrect(ex, y, ew, h, h / 2, TRACK, blend(color, TRACK, 0.55))
+        self.c.create_rectangle(ex + ew / 2 - 11, y + h - 3, ex + ew / 2 + 11, y + h - 1, fill=color, outline="")
+        self.c.cur, self.c.extra = "s", ()
+
+    def draw_header(self, W):
+        pad, y0, hh = 22, 8, 48
+        cy = y0 + hh / 2
+        self.rrect(pad, y0, W - 2 * pad, hh, 16, CARD, CARD_EDGE)
+        n, x0, x1 = 90, pad + 18, W - pad - 18
+        for i in range(n):  # accent line glowing along the bottom edge, fading out at both ends
+            t = i / (n - 1)
+            col = blend(ramp([CYAN, VIOLET, MAGENTA], t), CARD, min(1.0, min(t, 1 - t) * 5))
+            self.c.create_rectangle(x0 + (x1 - x0) * i / n, y0 + hh - 2, x0 + (x1 - x0) * (i + 1) / n + 0.5,
+                                    y0 + hh, fill=col, outline="")
+        # brand
+        self.c.create_image(pad + 15, cy, image=self.moon_image(26), anchor="w")
+        self.c.create_text(pad + 49, cy, text="PULSE", anchor="w", fill=TEXT, font=(NUM, 17, "bold"))
+        left_end = pad + 49 + self.measure("PULSE", 17, True, NUM)
+        # right: clock with a live heartbeat dot
+        up = int(time.time() - self.boot)
+        d, rem = divmod(up, 86400)
+        hrs, rem = divmod(rem, 3600)
+        tstr, ustr = time.strftime("%H:%M:%S"), f"UP {d}d {hrs:02d}h {rem // 60:02d}m"
+        clock_r = W - pad - 16
+        clock_w = max(self.measure(tstr, 11, False, NUM), self.measure(ustr, 7, True))
+        self.text(clock_r, cy - 7, tstr, 11, TEXT, False, "e", NUM)
+        self.text(clock_r, cy + 10, ustr, 7, MUTED, True, "e")
+        dot_x = clock_r - clock_w - 14
+        self.live_dot(dot_x, cy, CYAN)
+        # toolbar: one segmented group
+        rec = self.recorder.active
+        el = int(time.monotonic() - self.recorder.t0) if rec else 0
+        segs = [("◐  THEME", self.picker_open, VIOLET, self.toggle_picker),
+                (f"●  {el // 60}:{el % 60:02d}" if rec else "●  REC", rec, HOT, self.toggle_rec),
+                ("PIN", self.pinned, CYAN, self.toggle_pin),
+                ("MINI", False, TEXT, self.toggle_mini)]
+        widths = [self.measure(s[0], 8, True) + 26 for s in segs]
+        bh = 30
+        tb_w = sum(widths) + 4
+        tb_x = dot_x - 18 - tb_w
+        self.rrect(tb_x, cy - bh / 2 - 2, tb_w, bh + 4, (bh + 4) / 2, BG, CARD_EDGE)
+        x = tb_x + 2
+        for i, ((label, active, color, action), w) in enumerate(zip(segs, widths)):
+            if active:
+                self.rrect(x + 1, cy - bh / 2 + 1, w - 2, bh - 2, (bh - 2) / 2, TRACK, blend(color, TRACK, 0.5))
+            self.text(x + w / 2, cy, label, 8, color if active else MUTED, True, "center")
+            self.add_hit(x, cy - bh / 2, x + w, cy + bh / 2, action)
+            if i < len(segs) - 1 and not active and not segs[i + 1][1]:
+                self.c.create_line(x + w, cy - 7, x + w, cy + 7, fill=CARD_EDGE)
+            x += w
+        # tabs: segmented control placed in the free space between brand and toolbar
+        tabs = [(name, title.upper(), globals()[acc], self.measure(title.upper(), 9, True) + 58)
+                for name, title, acc in self.TABS]
+        total = sum(t[3] for t in tabs) + 4
+        host_x = left_end + 16
+        lo, hi = host_x + self.measure(self.host, 9) + 20, tb_x - 20
+        show_host = hi - lo >= total
+        if not show_host:  # not enough room: drop the PC name rather than overlap
+            lo = left_end + 20
+        else:
+            self.text(host_x, cy, self.host, 9, MUTED)
+        tx = max(lo, min((W - total) / 2, hi - total))  # centred when possible
+        th = 38
+        self.rrect(tx, cy - th / 2, total, th, th / 2, BG, CARD_EDGE)
+        x = tx + 2
+        spots = []
+        for i, (name, title, acc, w) in enumerate(tabs):
+            spots.append((x, name, title, acc, w, i))
+            x += w
+        for x, name, title, acc, w, i in spots:
+            if name == self.tab:
+                self.tab_slider(x + 1, cy - th / 2 + 3, w - 2, th - 6, acc)
+        self.c.extra = ("tabtext",)  # the sliding highlight is kept just beneath these
+        for x, name, title, acc, w, i in spots:
             active = name == self.tab
-            self.rrect(tx, y, tw, th, 16, TRACK if active else CARD, CARD_EDGE)
-            self.c.create_oval(tx + 16, y + th / 2 - 3, tx + 22, y + th / 2 + 3,
-                               fill=globals()[accent] if active else MUTED, outline="")
-            self.text(tx + 29, y + th / 2, title.upper(), 9, TEXT if active else MUTED, True)
-            self.text(tx + tw - 13, y + th / 2, str(i + 1), 8, MUTED, False, "e")
-            self.add_hit(tx, y, tx + tw, y + th, lambda n=name: self.set_tab(n))
+            self.c.create_oval(x + 14, cy - 3, x + 20, cy + 3, fill=acc if active else MUTED, outline="")
+            self.text(x + 28, cy, title, 9, TEXT if active else MUTED, True)
+            self.text(x + w - 12, cy, str(i + 1), 7, MUTED, False, "e")
+            self.add_hit(x, cy - th / 2, x + w, cy + th / 2, lambda n=name: self.set_tab(n))
+        self.c.extra = ()
 
     def pill(self, x, y, w, h, label, active, color, action, outline=None):
         self.rrect(x, y, w, h, h / 2, TRACK if active else CARD, outline or CARD_EDGE)
         self.text(x + w / 2, y + h / 2, label, 8, color if active else MUTED, True, "center")
         self.add_hit(x, y, x + w, y + h, action)
-
-    def draw_header_right(self, W):
-        pad = 22
-        up = int(time.time() - self.boot)
-        d, rem = divmod(up, 86400)
-        hh, rem = divmod(rem, 3600)
-        self.text(W - pad, 27, time.strftime("%H:%M:%S"), 11, TEXT, False, "e", NUM)
-        self.text(W - pad, 45, f"UP {d}d {hh:02d}h {rem // 60:02d}m", 7, MUTED, True, "e")
-        rec = self.recorder.active
-        if rec:
-            el = int(time.monotonic() - self.recorder.t0)
-            rec_label = f"●  {el // 60}:{el % 60:02d}"
-        else:
-            rec_label = "●  REC"
-        x = W - pad - 86
-        for label, active, color, action, w, outline in (
-                ("MINI", False, TEXT, self.toggle_mini, 50, None),
-                ("PIN", self.pinned, CYAN, self.toggle_pin, 44, None),
-                (rec_label, rec, HOT, self.toggle_rec, 66, HOT if rec else None),
-                ("◐  THEME", self.picker_open, VIOLET, self.toggle_picker, 74, None)):
-            x -= w
-            self.pill(x, 21, w, 26, label, active, color, action, outline)
-            x -= 6
 
     def ease(self, key, target):
         cur = self.eased.get(key, target)
@@ -1871,6 +1968,8 @@ class App:
         else:
             for fn, a, k in self.anim_calls:
                 fn(self, *a, **k)
+            if self.c.find_withtag("slider") and self.c.find_withtag("tabtext"):
+                self.cv.tag_lower("slider", "tabtext")  # highlight stays under the tab labels
             # waveform has its own layer, refreshed whenever a new 10 Hz sample lands
             if self.wave_geom and self.s.net.seq != self._wave_seq:
                 self.c.mode = "w"
@@ -1885,13 +1984,7 @@ class App:
         if self.mini:
             self.layout_mini(W, H)
             return
-        c = self.c
-        pad = 22
-        c.create_text(pad, 34, text="PULSE", anchor="w", fill=TEXT, font=(NUM, 20, "bold"))
-        c.create_rectangle(pad + 92, 26, pad + 94, 42, fill=CYAN, outline="")
-        self.text(pad + 106, 34, self.host, 10, MUTED)
-        self.draw_tabs(W)
-        self.draw_header_right(W)
+        self.draw_header(W)
         if self.tab == "network":
             self.draw_network(W, H)
         elif self.tab == "processes":
