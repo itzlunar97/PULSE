@@ -21,6 +21,7 @@ import tkinter as tk
 import tkinter.font as tkfont
 from collections import deque
 from functools import lru_cache
+from types import SimpleNamespace
 
 import psutil
 
@@ -102,6 +103,7 @@ LOGO_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pulse.png"
 NUM = "Bahnschrift"
 UI = "Segoe UI"
 HIST = 60
+DEMO = "--demo" in sys.argv  # simulated data (for presentations and screenshots); nothing is read from this PC
 
 
 @lru_cache(maxsize=256)
@@ -824,6 +826,171 @@ class Stats:
             self.gpu_rows[key].append(val)
 
 
+# ---------------------------------------------------------------- demo mode
+# Simulated "gaming PC" with fictional programs and documentation-only IP addresses
+# (RFC 5737: 192.0.2.x, 198.51.100.x, 203.0.113.x). Nothing is read from the real machine.
+DEMO_HOST = "DEMO-RIG  ·  Windows 11"
+DEMO_UPTIME = 3 * 86400 + 7 * 3600 + 42 * 60
+
+
+def _wave(t, *parts):
+    """Smooth pseudo-random signal: sum of sines (amplitude, frequency, phase)."""
+    return sum(a * math.sin(t * f + p) for a, f, p in parts)
+
+
+class DemoNet:
+    """Stands in for NetPoller: same attributes, simulated traffic at 10 samples/s."""
+
+    def __init__(self):
+        self.fast = False
+        self.seq = 0
+        self.t = time.monotonic()
+        self.wave_down = deque((self._down(self.t - (WAVE_N - i) / 10) for i in range(WAVE_N)), maxlen=WAVE_N)
+        self.wave_up = deque((self._up(self.t - (WAVE_N - i) / 10) for i in range(WAVE_N)), maxlen=WAVE_N)
+        self.down = self.up = 0.0
+        self.peak_down, self.peak_up = 11.8 * 2**20, 1.4 * 2**20
+        self.total_recv, self.total_sent = int(148.3 * 2**30), int(21.6 * 2**30)
+        self.established, self.listening, self.udp, self.remote_hosts = 38, 24, 31, 17
+        self.conns_ready = True
+        self.conn_top = [("Cyberforge", 9, "203.0.113.24:27015"), ("chrome", 14, "198.51.100.7:443"),
+                         ("StarfallLauncher", 4, "198.51.100.19:443"), ("Spotify", 3, "192.0.2.44:4070"),
+                         ("obs64", 2, "203.0.113.80:1935")]
+        self.conn_top.sort(key=lambda e: -e[1])
+        self._eth = (deque([0.0] * HIST, maxlen=HIST), deque([0.0] * HIST, maxlen=HIST))
+        self._wifi = (deque([0.0] * HIST, maxlen=HIST), deque([0.0] * HIST, maxlen=HIST))
+        for i in range(HIST):  # history so the heat strips start full
+            self._second(self.t - (HIST - i))
+        threading.Thread(target=self._run, daemon=True).start()
+
+    @staticmethod
+    def _down(t):  # a game download in bursts over steady streaming
+        burst = max(0.0, math.sin(t * 0.33)) ** 3 * 7.5 + max(0.0, math.sin(t * 1.9 + 1)) ** 8 * 2.5
+        return max(0.0, (1.1 + burst + _wave(t, (0.25, 3.1, 0), (0.15, 7.3, 2))) * 2**20)
+
+    @staticmethod
+    def _up(t):
+        return max(0.0, (190 + _wave(t, (70, 1.3, 0.5), (40, 4.1, 1), (25, 9.7, 3))) * 1024)
+
+    def _second(self, t):
+        self.down, self.up = self._down(t), self._up(t)
+        wd, wu = self.down * 0.004 + 18e3 + _wave(t, (9e3, 0.7, 0)), 6e3 + _wave(t, (3e3, 1.1, 1))
+        for hist, d, u in ((self._eth, self.down, self.up), (self._wifi, max(0, wd), max(0, wu))):
+            hist[0].append(NetPoller.scaled(d))
+            hist[1].append(NetPoller.scaled(u))
+        self.nic_view = [("Ethernet", self.down, self.up, list(self._eth[0]), list(self._eth[1]), 2500, 1),
+                         ("Wi-Fi", max(0, wd), max(0, wu), list(self._wifi[0]), list(self._wifi[1]), 866, 0)]
+
+    def set_fast(self, on):
+        self.fast = on
+
+    def _run(self):
+        n = 0
+        while True:
+            time.sleep(0.1)
+            t = time.monotonic()
+            self.wave_down.append(self._down(t))
+            self.wave_up.append(self._up(t))
+            self.seq += 1
+            n += 1
+            if n % 10 == 0:
+                self._second(t)
+
+
+class DemoProcs:
+    """Stands in for ProcPoller with fictional programs."""
+
+    # name, typical CPU %, memory (MB), processes, threads
+    APPS = [("Cyberforge", 17.5, 6900, 1, 96), ("chrome", 3.1, 2150, 22, 410), ("obs64", 4.2, 620, 1, 48),
+            ("StarfallLauncher", 1.2, 410, 4, 58), ("dwm", 1.4, 140, 1, 24), ("Spotify", 0.9, 380, 6, 82),
+            ("MsMpEng", 0.7, 260, 1, 52), ("System", 0.6, 0.2, 1, 240), ("audiodg", 0.6, 22, 1, 9),
+            ("svchost", 0.5, 520, 74, 980), ("PULSE", 0.5, 46, 1, 14), ("explorer", 0.4, 180, 1, 88),
+            ("SearchHost", 0.1, 95, 1, 40), ("csrss", 0.1, 3, 2, 30), ("lsass", 0.1, 11, 1, 12),
+            ("RuntimeBroker", 0.05, 24, 5, 40), ("Notepad++", 0.02, 18, 1, 6), ("ctfmon", 0.01, 12, 1, 10),
+            ("fontdrvhost", 0.0, 6, 2, 10), ("winlogon", 0.0, 5, 1, 6), ("sihost", 0.0, 27, 1, 14)]
+
+    def __init__(self, t):
+        self.ready = True
+        self.total_procs, self.total_threads = 284, 3912
+        self._hist = {a[0]: deque([0.0] * HIST, maxlen=HIST) for a in self.APPS}
+        for i in range(HIST):
+            self.step(t - (HIST - i))
+
+    def set_active(self, on):
+        pass
+
+    def step(self, t):
+        rows = []
+        for k, (name, cpu, mem, n, nt) in enumerate(self.APPS):
+            v = max(0.0, cpu * (1 + 0.35 * math.sin(t * (0.4 + k * 0.13) + k) + 0.15 * math.sin(t * 2.3 + k * 2)))
+            self._hist[name].append(v)
+            mem_b = mem * 2**20 * (1 + 0.02 * math.sin(t * 0.05 + k))
+            rows.append((name, v, mem_b, n, nt, list(self._hist[name])))
+        self.rows = rows
+
+
+class DemoStats:
+    """Stands in for Stats: a simulated mid-game gaming PC."""
+
+    def __init__(self):
+        self.cpu_name = "AMD Ryzen 7 7800X3D 8-Core Processor"
+        n = 16
+        self.cores = [0.0] * n
+        self.core_hist = [deque([0.0] * HIST, maxlen=HIST) for _ in range(n)]
+        self.cpu_hist, self.gpu_hist, self.ram_hist, self.down_hist, self.up_hist = (
+            deque([0.0] * HIST, maxlen=HIST) for _ in range(5))
+        self.gpu_rows = {k: deque([0.0] * HIST, maxlen=HIST) for k in ("UTIL", "TEMP", "POWER", "VRAM")}
+        self.nproc = 284
+        t = time.monotonic()
+        self.net = DemoNet()
+        self.procs = DemoProcs(t)
+        for i in range(HIST):  # fill 60 s of history so graphs and heat maps start full
+            self._sample(t - (HIST - i))
+        self._t = time.monotonic() - 1.0
+
+    def _sample(self, t):
+        c = []
+        bases = (64, 38, 58, 21, 49, 17, 41, 13, 26, 11, 19, 9, 15, 8, 12, 7)  # a few busy game threads
+        for i, base in enumerate(bases):
+            v = base + _wave(t, (base * 0.22, 0.6 + i * 0.07, i), (base * 0.1 + 2, 2.7 + i * 0.11, i * 2))
+            c.append(min(100.0, max(1.0, v)))
+        self.cores = c
+        self.cpu = sum(c) / len(c)
+        for hist, v in zip(self.core_hist, c):
+            hist.append(v)
+        self.cpu_hist.append(self.cpu)
+        self.freq = 4850 + _wave(t, (45, 0.9, 0), (20, 3.3, 1))
+        self.cpu_temp = 69 + _wave(t, (2.5, 0.21, 0), (0.8, 1.7, 1))
+        total = 32 * 2**30
+        used = total * (0.56 + 0.02 * math.sin(t * 0.05))
+        self.vm = SimpleNamespace(total=total, used=used, available=total - used, percent=used / total * 100)
+        self.swap = SimpleNamespace(total=8 * 2**30, used=1.1 * 2**30, percent=13.75)
+        self.ram_hist.append(self.vm.percent)
+        self.down, self.up = self.net._down(t), self.net._up(t)
+        self.down_hist.append(self.down)
+        self.up_hist.append(self.up)
+        self.dread = max(0.0, (14 + _wave(t, (12, 0.8, 0), (6, 3.9, 2))) * 2**20)
+        self.dwrite = max(0.0, (3 + _wave(t, (2.5, 1.2, 1))) * 2**20)
+        tb = 2**40
+        self.disks = [("C:", SimpleNamespace(total=1.82 * tb, used=0.76 * tb, percent=41.8)),
+                      ("D:", SimpleNamespace(total=3.64 * tb, used=2.47 * tb, percent=67.9))]
+        util = 66 + _wave(t, (6, 0.5, 0), (3, 2.9, 1))
+        temp = 64 + _wave(t, (1.6, 0.17, 0), (0.6, 1.3, 2))
+        power = 151 + _wave(t, (9, 0.6, 1), (4, 3.1, 0))
+        mem_used = 8120 + _wave(t, (120, 0.09, 0))
+        self.gpu = {"name": "NVIDIA GeForce RTX 4070 SUPER", "util": util, "temp": temp, "mem_used": mem_used,
+                    "mem_total": 12282.0, "power": power, "power_limit": 220.0,
+                    "clock": 2715 + _wave(t, (35, 0.8, 1))}
+        self.gpu_hist.append(util)
+        for key, val in (("UTIL", util), ("TEMP", (temp - 30) / 60 * 100), ("POWER", power / 220 * 100),
+                         ("VRAM", mem_used / 12282 * 100)):
+            self.gpu_rows[key].append(val)
+
+    def update(self):
+        self._t = time.monotonic()
+        self._sample(self._t)
+        self.procs.step(self._t)
+
+
 # ---------------------------------------------------------------- drawing
 def animated(fn):
     """Primitives that move between samples. During a full redraw the call is recorded,
@@ -950,8 +1117,8 @@ class App:
         self.dot_cv = tk.Canvas(self.root, width=28, height=28, bg=CARD, highlightthickness=0, bd=0)
         self._dot_on = False
         self.s = None  # created by the loader
-        self.boot = psutil.boot_time()
-        self.host = f"{platform.node()}  ·  {platform.system()} {platform.release()}"
+        self.boot = time.time() - DEMO_UPTIME if DEMO else psutil.boot_time()
+        self.host = DEMO_HOST if DEMO else f"{platform.node()}  ·  {platform.system()} {platform.release()}"
         self.eased = {}
         self._fonts = {}
         self._moons = {}
@@ -1050,13 +1217,13 @@ class App:
     def _load_steps(self):
         """Generator: each yield hands control back to Tk (status, progress) so the splash keeps moving."""
         if not self.splash:  # no startup screen: open straight away
-            self.s = Stats(self.cfg["lhm_url"])
+            self.s = DemoStats() if DEMO else Stats(self.cfg["lhm_url"])
             self._show_main(0.0)
             yield None
             self._refresh_frame()  # appear one frame later, with the title bar styled
             return
         yield "Connecting to sensors", 0.12
-        self.s = Stats(self.cfg["lhm_url"])
+        self.s = DemoStats() if DEMO else Stats(self.cfg["lhm_url"])
         # CPU % is measured over an interval: wait ~1 s so the dashboard opens with real numbers
         ready = time.monotonic() + 1.0
         while time.monotonic() < ready:

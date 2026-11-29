@@ -4,6 +4,10 @@
 
 It is a single Python file with one dependency (`psutil`). It's built to stay light while it runs: about 15–20% of one CPU core at a smooth 30 fps, and about 1% while minimised.
 
+![PULSE Overview tab: CPU with per-thread heat map, GPU with utilisation, temperature, power and VRAM heat map, memory, storage and network panels](docs/screenshots/overview.png)
+
+<sub>All screenshots use PULSE's [demo mode](#demo-mode), so the PC, hardware, programs and network addresses shown are simulated.</sub>
+
 ---
 
 ## Why PULSE exists
@@ -42,13 +46,19 @@ PULSE sits in between. It's a **single, good-looking dashboard** that shows what
 - **Adapters:** each active network adapter with live rates, link speed and a 60-second heat strip.
 - **Connections by process:** which programs have the most open internet connections, with an example remote address for each. Loopback connections are excluded.
 
+![Network tab: summary tiles, pixelated traffic waveform with download above and upload below the centre line, adapter heat strips and connections by process](docs/screenshots/network.png)
+
 ### Processes tab
 - Programs **grouped by name**, like Task Manager's app groups, with CPU %, memory (private working set, the same figure Task Manager shows) and process count.
 - A **60-second CPU heat strip** for each program, on an automatic scale.
 - Click **CPU** or **MEMORY** to sort.
 
+![Processes tab: programs grouped by name with a 60-second CPU heat strip, CPU %, memory and process count](docs/screenshots/processes.png)
+
 ### Alerts
 A red panel appears when a reading stays at or above its limit for **3 consecutive seconds**, so one-second spikes don't trigger it. If PULSE is in the background, its taskbar button flashes. Click the panel to dismiss it. It comes back if a new alert starts.
+
+<img src="docs/screenshots/alerts.png" width="620" alt="Alert panel reading '1 ALERT: GPU temp 63 °C, limit 60' with 'click to dismiss'">
 
 | Alert | Default limit |
 |---|---|
@@ -75,6 +85,8 @@ The files open directly in Excel, Google Sheets, or any plotting tool.
 - **MINI** (or `M`) shrinks PULSE to a small **always-on-top overlay** with CPU, GPU, RAM and network. **FULL** returns to the full window.
 - **PIN** (or `T`) keeps the full window on top of other windows.
 
+<img src="docs/screenshots/mini.png" width="380" alt="Mini overlay showing CPU, GPU, RAM and network at a glance">
+
 ### Colour themes
 Click **◐ THEME** (or press `P`) to open the theme picker. Each card previews that theme's background, accent colours and heat-map gradient, and clicking one applies it instantly. Everything follows the theme: cards, gauges, graphs, heat maps, the network waveform, the startup screen, and the window's title bar (light for Daylight, dark for the rest). Your choice is remembered.
 
@@ -91,8 +103,28 @@ Click **◐ THEME** (or press `P`) to open the theme picker. Each card previews 
 
 In mini mode, `P` cycles to the next theme.
 
+![Theme picker with eight theme cards, each previewing its colours and heat-map gradient](docs/screenshots/themes.png)
+
+<table>
+  <tr>
+    <td><img src="docs/screenshots/theme-synthwave.png" alt="Overview in the Synthwave theme"></td>
+    <td><img src="docs/screenshots/theme-daylight.png" alt="Overview in the Daylight light theme"></td>
+    <td><img src="docs/screenshots/theme-terminal.png" alt="Network tab in the Terminal theme"></td>
+  </tr>
+  <tr>
+    <td align="center"><b>Synthwave</b></td>
+    <td align="center"><b>Daylight</b></td>
+    <td align="center"><b>Terminal</b></td>
+  </tr>
+</table>
+
 ### Startup screen
 When PULSE opens, a startup screen with the crescent-moon logo and a progress bar shows while it connects to the sensors and takes a first full reading. CPU usage has to be measured over about a second, so this lets the dashboard open with **real numbers instead of zeros**. Once everything is ready, the startup screen **crossfades** into the dashboard. The whole sequence takes about 2 seconds. To skip it, launch with `--no-splash` or set `"splash": false` in the [settings file](#settings).
+
+<img src="docs/screenshots/splash.png" width="460" alt="Startup screen: crescent-moon logo, PULSE wordmark and a gradient progress bar reading 'Taking first readings'">
+
+### Demo mode
+Launch with `--demo` to run PULSE on **simulated data**: a made-up gaming PC with fictional programs and network traffic, using only IP addresses reserved for documentation. Nothing is read from your computer. It's handy for presentations, trying out themes, and taking screenshots without showing anything private. All screenshots in this README are made this way by `python tools/make_screenshots.py`, which captures only PULSE's own window.
 
 ### Remembers your setup
 Window size and position (including maximised state), last tab, sort order, pin and mini mode are saved when you close PULSE and restored the next time you open it. If a saved position belongs to a monitor that's no longer connected, the window is moved back on screen.
@@ -155,6 +187,7 @@ PyInstaller-built programs are sometimes wrongly flagged by antivirus software. 
 | `--processes` | Open on the Processes tab |
 | `--mini` | Start in mini overlay mode |
 | `--no-splash` | Skip the startup screen and open immediately |
+| `--demo` | Show simulated data instead of your PC's (see [Demo mode](#demo-mode)) |
 
 Without an option, PULSE opens the way you left it. The options also work with `pythonw` and `PULSE.pyw`, e.g. `pythonw hwmonitor.py --mini`.
 
