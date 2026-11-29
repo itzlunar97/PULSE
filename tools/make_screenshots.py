@@ -75,7 +75,10 @@ def main():
     os.makedirs(os.path.join(os.environ["APPDATA"], "PULSE"), exist_ok=True)
     with open(hm.SETTINGS_PATH, "w") as f:
         f.write('{"geometry": "1280x800+40+40", "theme": "pulse"}')
+    hm.get_autostart = lambda: False  # never read or show the real Start-with-Windows setting
     app = hm.App()
+    if app.tray:  # the alert shot must not pop real Windows notifications
+        app.tray.notify = lambda *a: True
 
     def run(s):
         end = time.monotonic() + s
@@ -105,6 +108,28 @@ def main():
     shot("overview.png", "overview")
     shot("network.png", "network", settle=3)
     shot("processes.png", "processes")
+    app.set_range("session")
+    app.set_tab("history")
+    run(2)
+    chart = next(c for c in app.hist_charts if c)  # hover the crosshair over the middle of the charts
+    app.hover_x = (chart[0] + chart[2] * 0.62, chart[1] + 30)
+    app.draw_hover()
+    run(0.3)
+    capture(hwnd, "history.png")
+    app.hover_x = None
+    shot("sensors.png", "sensors")
+    app.set_tab("overview")
+    app.toggle_settings()
+    run(1.5)
+    capture(hwnd, "settings.png")
+    app.close_overlays()
+    hm.Recorder.folder = staticmethod(lambda: os.path.join(os.environ["APPDATA"], "logs"))
+    app.toggle_rec()
+    run(6)
+    app.toggle_rec()
+    run(1.5)
+    capture(hwnd, "summary.png", crop=(1280 // 2 - 300, 800 // 2 - 220, 600, 440))
+    app.close_overlays()
     app.set_tab("overview")
     app.toggle_picker()
     run(1.5)
@@ -126,6 +151,10 @@ def main():
     # mini overlay
     app.toggle_mini()
     run(2.5)
+    if app.window_hidden():
+        app.show_window()
+        run(1.5)
+    print("  mini window:", app.root.state(), app.root.geometry())
     capture(hwnd, "mini.png")
     app.root.destroy()
     print("done ->", OUT)
