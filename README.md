@@ -13,6 +13,8 @@
 - **Eight colour themes**
 - An **in-app settings screen**
 
+**New in 1.0:** History and Sensors tabs, AMD and Intel GPU support, a tray icon with Start with Windows and alert notifications, a settings screen, recording summaries, and sharp rendering on high-DPI screens. See the [changelog](CHANGELOG.md).
+
 It is a single Python file with one dependency (`psutil`), or a ready-to-run `PULSE.exe` from [Releases](https://github.com/itzlunar97/PULSE/releases/latest). It's built to stay light while it runs: about 15–20% of one CPU core at a smooth 30 fps, and about 1% while minimised or in the tray.
 
 ![PULSE Overview tab: CPU with per-thread heat map, GPU with utilisation, temperature, power and VRAM heat map, memory, storage and network panels](docs/screenshots/overview.png)
@@ -346,7 +348,12 @@ PULSE is designed to stay out of the way of what you're actually doing.
 ## Development
 
 - **Tests:** `python tests/smoke_test.py` drives the app in demo mode through every tab, theme, overlay and setting, including 150% UI size, and unit-checks the sensor parser and history store. GitHub Actions runs it on every push ([CI](.github/workflows/ci.yml)).
-- **Releases:** pushing a version tag such as `v1.0.0` runs the tests, builds `PULSE.exe` and publishes it as a release ([release workflow](.github/workflows/release.yml)). The version number lives in `hwmonitor.py` (`VERSION`).
+- **Releases:** to make one:
+  1. Bump `VERSION` in `hwmonitor.py`.
+  2. Move the `[Unreleased]` notes in [CHANGELOG.md](CHANGELOG.md) under the new version.
+  3. Push a tag such as `v1.1.0`.
+
+  The [release workflow](.github/workflows/release.yml) then runs the tests, builds `PULSE.exe`, and publishes it with that version's changelog section as the release notes.
 - **Screenshots:** `python tools/make_screenshots.py` regenerates every image in this README from demo mode.
 
 ## Limitations
@@ -359,6 +366,7 @@ PULSE is designed to stay out of the way of what you're actually doing.
 
 ## Roadmap ideas
 
+- Click-through gaming overlay with FPS, frame times and 1% lows (via PresentMon)
 - Open and chart past CSV logs in the History tab
 - Bandwidth per program
 - Several GPUs side by side
