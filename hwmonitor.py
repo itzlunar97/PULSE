@@ -947,12 +947,15 @@ class App:
         self.cv = tk.Canvas(self.root, bg=BG, highlightthickness=0)
         self.cv.pack(fill="both", expand=True)
         self.c = Layered(self.cv)
+        self.dot_cv = tk.Canvas(self.root, width=28, height=28, bg=CARD, highlightthickness=0, bd=0)
+        self._dot_on = False
         self.s = None  # created by the loader
         self.boot = psutil.boot_time()
         self.host = f"{platform.node()}  ·  {platform.system()} {platform.release()}"
         self.eased = {}
         self._fonts = {}
         self._moons = {}
+        self._slider_static = False
         self.imgs = []
         self.anim_calls = []
         self.dt = 0.033
@@ -1324,21 +1327,41 @@ class App:
             img.put(" ".join(rows))
         return img
 
-    @animated
-    def live_dot(self, x, y, color):
+    def place_dot(self, x, y):
+        """The heartbeat dot lives on its own tiny canvas: Tk repaints one rectangle covering
+        everything that changed, so animating it on the main canvas would stretch that
+        rectangle over the whole window every frame."""
+        self.dot_cv.configure(bg=CARD)
+        self.dot_cv.place(x=x - 14, y=y - 14)
+        self._dot_on = True
+
+    def tick_dot(self):
         """Heartbeat: a ring that expands and fades every 1.4 s."""
-        self.c.cur = "a"
         ph = (time.monotonic() % 1.4) / 1.4
         r = 3.5 + 7 * ph
-        self.c.create_oval(x - r, y - r, x + r, y + r, outline=blend(color, CARD, 1 - ph), width=2)
-        self.c.create_oval(x - 3.5, y - 3.5, x + 3.5, y + 3.5, fill=color, outline="")
-        self.c.cur = "s"
+        d = self.dot_cv
+        d.delete("all")
+        d.create_oval(14 - r, 14 - r, 14 + r, 14 + r, outline=blend(CYAN, CARD, 1 - ph), width=2)
+        d.create_oval(10.5, 10.5, 17.5, 17.5, fill=CYAN, outline="")
 
     @animated
     def tab_slider(self, x, y, w, h, color):
-        """Active-tab highlight that glides to the selected tab."""
-        self.c.cur, self.c.extra = "a", ("slider",)
+        """Active-tab highlight that glides to the selected tab. It is only animated while
+        moving; once settled it becomes a static item, so it costs nothing per frame."""
         ex, ew = self.ease("tab_x", x), self.ease("tab_w", w)
+        moving = abs(ex - x) > 0.4 or abs(ew - w) > 0.4
+        if not moving:
+            ex, ew = self.eased["tab_x"], self.eased["tab_w"] = x, w
+        if self.c.mode == "both":  # full redraw
+            self._slider_static = not moving
+            layer = "s" if not moving else "a"
+        else:  # in-between frame
+            if self._slider_static:
+                return
+            layer = "a"
+            if not moving:
+                self._size = None  # just settled: next frame redraws it as a static item
+        self.c.cur, self.c.extra = layer, ("slider",)
         self.rrect(ex, y, ew, h, h / 2, TRACK, blend(color, TRACK, 0.55))
         self.c.create_rectangle(ex + ew / 2 - 11, y + h - 3, ex + ew / 2 + 11, y + h - 1, fill=color, outline="")
         self.c.cur, self.c.extra = "s", ()
@@ -1367,7 +1390,7 @@ class App:
         self.text(clock_r, cy - 7, tstr, 11, TEXT, False, "e", NUM)
         self.text(clock_r, cy + 10, ustr, 7, MUTED, True, "e")
         dot_x = clock_r - clock_w - 14
-        self.live_dot(dot_x, cy, CYAN)
+        self.place_dot(dot_x, cy)
         # toolbar: one segmented group
         rec = self.recorder.active
         el = int(time.monotonic() - self.recorder.t0) if rec else 0
@@ -1965,11 +1988,14 @@ class App:
             self.anim_calls = []
             self.wave_geom = None
             self.layout(W, H)
+            if not self._dot_on or self.picker_open:  # mini mode / picker open: hide the heartbeat
+                self._dot_on = False
+                self.dot_cv.place_forget()
         else:
             for fn, a, k in self.anim_calls:
                 fn(self, *a, **k)
-            if self.c.find_withtag("slider") and self.c.find_withtag("tabtext"):
-                self.cv.tag_lower("slider", "tabtext")  # highlight stays under the tab labels
+            if self.cv.find_withtag("slider&&a"):  # only while gliding
+                self.cv.tag_lower("slider&&a", "tabtext")  # highlight stays under the tab labels
             # waveform has its own layer, refreshed whenever a new 10 Hz sample lands
             if self.wave_geom and self.s.net.seq != self._wave_seq:
                 self.c.mode = "w"
@@ -1977,10 +2003,13 @@ class App:
                 self.draw_wave()
                 self.cv.tag_lower("w", "wgrid")  # keep the grid gaps on top
             self.cv.tag_raise("overlay")  # alert panel stays above redrawn graphs/bars
+        if self._dot_on:
+            self.tick_dot()
         self.root.after(max(1, int(30 - (time.perf_counter() - t0) * 1000)), self.frame)
 
     def layout(self, W, H):
         self.hits = []
+        self._dot_on = False  # draw_header turns it back on
         if self.mini:
             self.layout_mini(W, H)
             return
