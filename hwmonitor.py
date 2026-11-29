@@ -39,6 +39,7 @@ WARN = "#FFB020"
 HOT = "#FF4D4D"
 
 ICON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pulse.ico")
+LOGO_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pulse.png")
 
 NUM = "Bahnschrift"
 UI = "Segoe UI"
@@ -582,6 +583,7 @@ SETTINGS_PATH = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")),
 DEFAULTS = {
     "geometry": None, "mini_geometry": None, "maximized": False,
     "tab": "overview", "pinned": False, "mini": False, "proc_sort": "cpu",
+    "splash": True,  # startup screen while sensors warm up (or launch with --no-splash)
     "lhm_url": "http://localhost:8085/data.json",
     # alert limits; an alert fires after 3 consecutive seconds at or above the limit
     "alerts": {"cpu_load": 95, "cpu_temp": 90, "gpu_temp": 83, "ram": 90, "vram": 95, "disk": 95},
@@ -765,6 +767,90 @@ def animated(fn):
     return wrapper
 
 
+class Splash:
+    """Borderless startup card: logo, name, progress bar and status line.
+    Shown while the main window loads invisibly behind it, then crossfaded away."""
+
+    KEY = "#010203"  # colour made transparent, so the card can have rounded corners
+    W, H = 460, 330
+
+    def __init__(self, root, cx, cy):
+        self.top = top = tk.Toplevel(root)
+        top.overrideredirect(True)
+        top.attributes("-topmost", True)
+        try:
+            top.attributes("-transparentcolor", self.KEY)
+        except tk.TclError:
+            pass
+        top.configure(bg=self.KEY)
+        top.geometry(f"{self.W}x{self.H}+{int(cx - self.W / 2)}+{int(cy - self.H / 2)}")
+        self.cv = tk.Canvas(top, width=self.W, height=self.H, bg=self.KEY, highlightthickness=0)
+        self.cv.pack()
+        self.progress = self.shown = 0.0
+        self.alive = True
+        self.logo = None
+        self._draw()
+        self._tick()
+
+    @staticmethod
+    def _rr(x, y, w, h, r):
+        return [x + r, y, x + w - r, y, x + w, y, x + w, y + r, x + w, y + h - r, x + w, y + h,
+                x + w - r, y + h, x + r, y + h, x, y + h, x, y + h - r, x, y + r, x, y]
+
+    def _draw(self):
+        cv, W = self.cv, self.W
+        cv.create_polygon(self._rr(0, 0, W, self.H, 26), smooth=True, fill=BG, outline=CARD_EDGE)
+        lx, ly = W / 2, 116
+        for i in range(10):  # soft violet glow behind the logo
+            r = 104 - i * 5
+            cv.create_oval(lx - r, ly - r, lx + r, ly + r, outline="", fill=blend(VIOLET, BG, 0.015 + i * 0.011))
+        try:
+            self.logo = tk.PhotoImage(file=LOGO_PATH)
+            cv.create_image(lx, ly, image=self.logo)
+        except tk.TclError:  # logo file missing: draw the crescent with two discs
+            cv.create_oval(lx - 46, ly - 46, lx + 46, ly + 46, fill=VIOLET, outline="")
+            cv.create_oval(lx - 22, ly - 62, lx + 62, ly + 22, fill=BG, outline="")
+        cv.create_text(lx, 214, text="PULSE", fill=TEXT, font=(NUM, 26, "bold"))
+        cv.create_text(lx, 243, text="HARDWARE MONITOR", fill=MUTED, font=(UI, 8, "bold"))
+        self.bx, self.by, self.bw = (W - 260) / 2, 272, 260
+        cv.create_rectangle(self.bx, self.by, self.bx + self.bw, self.by + 4, fill=TRACK, outline="")
+        self.status = cv.create_text(lx, 296, text="Starting…", fill=MUTED, font=(UI, 9))
+
+    def _tick(self):
+        if not self.alive:
+            return
+        self.shown += (self.progress - self.shown) * 0.2
+        cv, n = self.cv, 52
+        cv.delete("bar")
+        fw = self.bw * self.shown
+        seg = self.bw / n
+        for i in range(n):  # gradient fill: cyan -> violet -> magenta
+            x0 = self.bx + i * seg
+            if x0 >= self.bx + fw:
+                break
+            cv.create_rectangle(x0, self.by, min(x0 + seg + 0.5, self.bx + fw), self.by + 4,
+                                fill=ramp([CYAN, VIOLET, MAGENTA], i / (n - 1)), outline="", tags="bar")
+        if fw > 2:
+            hx = self.bx + fw
+            cv.create_oval(hx - 3, self.by - 1, hx + 3, self.by + 5, fill=TEXT, outline="", tags="bar")
+        self.top.after(16, self._tick)
+
+    def set(self, status, progress):
+        self.cv.itemconfigure(self.status, text=status)
+        self.progress = max(self.progress, progress)
+
+    def error(self, msg, on_click):
+        self.cv.itemconfigure(self.status, text=msg + "   ·   click to close", fill=HOT)
+        self.cv.bind("<Button-1>", lambda e: on_click())
+
+    def set_alpha(self, a):
+        self.top.attributes("-alpha", a)
+
+    def destroy(self):
+        self.alive = False
+        self.top.destroy()
+
+
 class App:
     MIN_FULL = (1000, 680)
     TABS = (("overview", "Overview", CYAN), ("network", "Network", AMBER), ("processes", "Processes", VIOLET))
@@ -776,6 +862,7 @@ class App:
         except Exception:
             pass
         self.root = tk.Tk()
+        self.root.withdraw()  # stays hidden until loaded; the startup screen shows meanwhile
         self.root.title("PULSE  -  Hardware Monitor")
         if os.path.exists(ICON_PATH):
             try:
@@ -783,16 +870,14 @@ class App:
             except tk.TclError:
                 pass
         self.root.minsize(*self.MIN_FULL)
-        self.root.geometry(safe_geometry(self.cfg["geometry"], "1100x760"))
+        geom = safe_geometry(self.cfg["geometry"], "1100x760")
+        self.root.geometry(geom)
         self.root.configure(bg=BG)
         self.hwnd = None
-        self._dark_titlebar()
-        if self.cfg["maximized"]:
-            self.root.state("zoomed")
         self.cv = tk.Canvas(self.root, bg=BG, highlightthickness=0)
         self.cv.pack(fill="both", expand=True)
         self.c = Layered(self.cv)
-        self.s = Stats(self.cfg["lhm_url"])
+        self.s = None  # created by the loader
         self.boot = psutil.boot_time()
         self.host = f"{platform.node()}  ·  {platform.system()} {platform.release()}"
         self.eased = {}
@@ -835,10 +920,91 @@ class App:
         self._wave_seq = -1
         self._wave_pal = {}
         self._dismissed = set()
+        # startup: splash screen + step-by-step loader (keeps the splash animating)
+        self.splash = None
+        if self.cfg["splash"] and "--no-splash" not in sys.argv:
+            try:
+                self.splash = Splash(self.root, *self._splash_center(geom))
+            except tk.TclError:
+                self.splash = None
+        self._t_start = time.monotonic()
+        self._loader = self._load_steps()
+        self._run_loader()
+
+    # ---- startup
+    def _splash_center(self, geom):
+        """Centre the startup screen where the main window will appear."""
+        if self.cfg["mini"] or "--mini" in sys.argv:
+            geom = safe_geometry(self.cfg["mini_geometry"], "")
+        m = re.match(r"^(\d+)x(\d+)\+(-?\d+)\+(-?\d+)$", geom or "")
+        if m and not self.cfg["maximized"]:
+            w, h, x, y = map(int, m.groups())
+            return x + w / 2, y + h / 2
+        return self.root.winfo_screenwidth() / 2, self.root.winfo_screenheight() / 2
+
+    def _run_loader(self):
+        try:
+            step = next(self._loader)
+        except StopIteration:
+            return
+        except Exception as e:  # don't leave a frozen splash behind
+            import traceback
+            traceback.print_exc()
+            if self.splash:
+                self.splash.error(f"Couldn't start: {e}", self.root.destroy)
+                return
+            raise
+        if step and self.splash:
+            self.splash.set(*step)
+        self.root.after(15, self._run_loader)
+
+    def _show_main(self, alpha):
+        self.root.attributes("-alpha", alpha)
+        self.root.deiconify()
+        if self.cfg["maximized"]:
+            self.root.state("zoomed")
+        self._dark_titlebar()
         self.set_pin(self.cfg["pinned"])
         if self.cfg["mini"] or "--mini" in sys.argv:
             self.toggle_mini()
         self.frame()
+
+    def _load_steps(self):
+        """Generator: each yield hands control back to Tk (status, progress) so the splash keeps moving."""
+        if not self.splash:  # no startup screen: open straight away
+            self.s = Stats(self.cfg["lhm_url"])
+            self._show_main(1.0)
+            return
+        yield "Connecting to sensors", 0.12
+        self.s = Stats(self.cfg["lhm_url"])
+        # CPU % is measured over an interval: wait ~1 s so the dashboard opens with real numbers
+        ready = time.monotonic() + 1.0
+        while time.monotonic() < ready:
+            yield "Taking first readings", 0.3 + 0.45 * (1 - (ready - time.monotonic()))
+        self.s.update()
+        self.after_sample()
+        yield "Preparing dashboard", 0.85
+        self._show_main(0.0)  # built and drawn, but invisible until the fade
+        yield "Ready", 1.0
+        end = max(time.monotonic() + 0.3, self._t_start + 1.6)  # let the bar finish
+        while time.monotonic() < end:
+            yield None
+        t0 = time.monotonic()
+        while True:  # crossfade: dashboard in, startup screen out
+            k = min(1.0, (time.monotonic() - t0) / 0.45)
+            e = k * k * (3 - 2 * k)
+            self.root.attributes("-alpha", e)
+            self.splash.set_alpha(1 - e)
+            if k >= 1:
+                break
+            yield None
+        self.splash.destroy()
+        self.splash = None
+        self.root.attributes("-alpha", 1.0)
+        try:
+            self.root.focus_force()
+        except tk.TclError:
+            pass
 
     # ---- interaction
     def add_hit(self, x0, y0, x1, y1, action):

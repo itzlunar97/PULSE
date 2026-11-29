@@ -1,5 +1,6 @@
 """
-Generates pulse.ico: a crescent moon in PULSE's palette on a dark rounded tile.
+Generates pulse.ico (app/shortcut icon) and pulse.png (128 px logo for the startup screen):
+a crescent moon in PULSE's palette on a dark rounded tile.
 No dependencies (pure Python + zlib).  Usage:  python tools/make_icon.py [preview.png]
 """
 import os
@@ -96,6 +97,9 @@ def main():
     for n in SIZES:
         rows = render(n)
         images.append((n, png(rows, n) if n >= 128 else dib(rows, n)))
+        if n == 128:  # startup-screen logo
+            with open(os.path.join(os.path.dirname(here), "pulse.png"), "wb") as f:
+                f.write(png(rows, n))
         if n == 256 and len(sys.argv) > 1:
             with open(sys.argv[1], "wb") as f:
                 f.write(png(rows, n))
