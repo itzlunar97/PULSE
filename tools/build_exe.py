@@ -20,7 +20,9 @@ except ImportError:
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILD = os.path.join(ROOT, "build")
-VERSION = (1, 0, 0, 0)
+with open(os.path.join(ROOT, "hwmonitor.py"), encoding="utf-8") as _f:  # single source of truth: hwmonitor.VERSION
+    _v = next(line.split('"')[1] for line in _f if line.startswith("VERSION = "))
+VERSION = tuple(int(p) for p in (_v.split(".") + ["0"] * 4)[:4])
 
 VERSION_INFO = f"""
 VSVersionInfo(
