@@ -16,5 +16,6 @@ if ($match.Success) {
     Write-Warning "No CHANGELOG.md section for $version"
 }
 $notes += Get-Content (Join-Path $root ".github/release-notes.md") -Raw -Encoding UTF8
-Set-Content -Path $Out -Value $notes -Encoding UTF8
+# UTF-8 without a byte-order mark (Windows PowerShell 5.1's -Encoding UTF8 adds one, which breaks the first heading)
+[IO.File]::WriteAllText((Join-Path (Get-Location) $Out), $notes, (New-Object System.Text.UTF8Encoding $false))
 Write-Output "Wrote $Out ($($notes.Length) characters)"
