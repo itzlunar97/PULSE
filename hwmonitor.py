@@ -1,0 +1,1591 @@
+"""
+PULSE - a sleek dark hardware monitor for Windows.
+
+Requires:  pip install psutil
+GPU stats come from NVML (nvml.dll, ships with NVIDIA drivers); nvidia-smi is the fallback.
+"""
+import ctypes
+import json
+import math
+import os
+import platform
+import re
+import urllib.request
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+from collections import deque
+from functools import lru_cache
+
+import psutil
+
+# ---------------------------------------------------------------- palette
+BG = "#0A0C10"
+CARD = "#12151C"
+CARD_EDGE = "#1C212C"
+TRACK = "#1E2430"
+TEXT = "#E8ECF4"
+MUTED = "#6B7488"
+CYAN = "#22D3EE"      # CPU
+MAGENTA = "#FF4D8D"   # GPU
+VIOLET = "#A78BFA"    # memory
+LIME = "#B6FF3B"      # storage
+AMBER = "#FFB020"     # network
+WARN = "#FFB020"
+HOT = "#FF4D4D"
+
+NUM = "Bahnschrift"
+UI = "Segoe UI"
+HIST = 60
+
+
+@lru_cache(maxsize=256)
+def blend(a, b, t):
+    """Mix hex colour a into b by t (0..1)."""
+    a = [int(a[i:i + 2], 16) for i in (1, 3, 5)]
+    b = [int(b[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#%02x%02x%02x" % tuple(int(b[i] + (a[i] - b[i]) * t) for i in range(3))
+
+
+HEAT_STOPS = ["#141A26", "#3B2A8F", "#FF4D8D", "#FFB020", "#FFF3B0"]  # cold -> white-hot
+GRID = blend(CARD_EDGE, CARD, 0.7)
+
+
+def heat_color(t):
+    t = min(max(t, 0.0), 1.0) * (len(HEAT_STOPS) - 1)
+    i = min(int(t), len(HEAT_STOPS) - 2)
+    return blend(HEAT_STOPS[i + 1], HEAT_STOPS[i], t - i)
+
+
+HEAT_LUT = [heat_color(i / 100) for i in range(101)]  # 0-100 -> colour, precomputed
+
+# network waveform
+WAVE_N = 300                     # 30 s of history at 10 samples/s
+WAVE_DOWN = ["#4A2A8F", "#FF4D8D", "#FFB020", "#FFF3B0"]   # violet -> magenta -> amber -> white-hot
+WAVE_UP = ["#0E4C5C", "#22D3EE", "#B5F5FF"]                # deep teal -> cyan -> ice
+UNLIT = "#161B26"
+AXIS = "#2A3142"
+
+
+def ramp(stops, t):
+    t = min(max(t, 0.0), 1.0) * (len(stops) - 1)
+    i = min(int(t), len(stops) - 2)
+    return blend(stops[i + 1], stops[i], t - i)
+
+
+def load_color(v, base):
+    return HOT if v >= 90 else WARN if v >= 75 else base
+
+
+def fmt_bytes(n, rate=False):
+    units = ["B", "KB", "MB", "GB", "TB"]
+    n = float(n)
+    i = 0
+    while n >= 1024 and i < len(units) - 1:
+        n /= 1024
+        i += 1
+    s = f"{n:.0f}" if n >= 100 or i == 0 else f"{n:.1f}"
+    return f"{s} {units[i]}" + ("/s" if rate else "")
+
+
+# ---------------------------------------------------------------- sampling
+class NVML:
+    """Direct reads from the NVIDIA driver library: microseconds per sample, no child process."""
+
+    class _Util(ctypes.Structure):
+        _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
+
+    class _Mem(ctypes.Structure):
+        _fields_ = [("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong), ("used", ctypes.c_ulonglong)]
+
+    def __init__(self):
+        self.lib = ctypes.WinDLL("nvml.dll")
+        if self.lib.nvmlInit_v2() != 0:
+            raise OSError("nvmlInit failed")
+        self.h = ctypes.c_void_p()
+        if self.lib.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(self.h)) != 0:
+            raise OSError("no NVIDIA device")
+        buf = ctypes.create_string_buffer(96)
+        self.lib.nvmlDeviceGetName(self.h, buf, 96)
+        self.name = buf.value.decode(errors="replace")
+
+    def read(self):
+        L, h, ref = self.lib, self.h, ctypes.byref
+        u, m = self._Util(), self._Mem()
+        t, p, pl, clk = ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint()
+        ok = lambda rc: rc == 0  # noqa: E731
+        return {
+            "name": self.name,
+            "util": float(u.gpu) if ok(L.nvmlDeviceGetUtilizationRates(h, ref(u))) else None,
+            "temp": float(t.value) if ok(L.nvmlDeviceGetTemperature(h, 0, ref(t))) else None,
+            "mem_used": m.used / 2**20 if ok(L.nvmlDeviceGetMemoryInfo(h, ref(m))) else None,
+            "mem_total": m.total / 2**20 or None,
+            "power": p.value / 1000 if ok(L.nvmlDeviceGetPowerUsage(h, ref(p))) else None,
+            "power_limit": pl.value / 1000 if ok(L.nvmlDeviceGetEnforcedPowerLimit(h, ref(pl))) else None,
+            "clock": float(clk.value) if ok(L.nvmlDeviceGetClockInfo(h, 0, ref(clk))) else None,
+        }
+
+
+class CpuClock:
+    """Live CPU clock. psutil on Windows only reports the fixed rated speed, so scale it by
+    the '% Processor Performance' counter (goes above 100% when boosting)."""
+
+    class _Fmt(ctypes.Structure):
+        _fields_ = [("CStatus", ctypes.c_ulong), ("doubleValue", ctypes.c_double)]
+
+    def __init__(self):
+        f = psutil.cpu_freq()
+        self.base = (f.max or f.current) if f else 0
+        self.pdh = None
+        try:
+            pdh = ctypes.WinDLL("pdh.dll")
+            self.q, self.c = ctypes.c_void_p(), ctypes.c_void_p()
+            if (pdh.PdhOpenQueryW(None, None, ctypes.byref(self.q)) == 0 and
+                    pdh.PdhAddEnglishCounterW(self.q, "\\Processor Information(_Total)\\% Processor Performance",
+                                              None, ctypes.byref(self.c)) == 0):
+                pdh.PdhCollectQueryData(self.q)
+                self.pdh = pdh
+        except OSError:
+            pass
+
+    def read(self):
+        if self.pdh:
+            v = self._Fmt()
+            if (self.pdh.PdhCollectQueryData(self.q) == 0 and
+                    self.pdh.PdhGetFormattedCounterValue(self.c, 0x200, None, ctypes.byref(v)) == 0):
+                return self.base * v.doubleValue / 100
+        return self.base
+
+
+class GPUPoller(threading.Thread):
+    """Fallback when nvml.dll can't be loaded."""
+    QUERY = ("name,utilization.gpu,temperature.gpu,memory.used,memory.total,"
+             "power.draw,power.limit,clocks.gr")
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.data = None
+        self.flags = 0x08000000 if platform.system() == "Windows" else 0  # CREATE_NO_WINDOW
+
+    @staticmethod
+    def _f(s):
+        try:
+            return float(s)
+        except ValueError:
+            return None
+
+    def run(self):
+        while True:
+            try:
+                out = subprocess.run(
+                    ["nvidia-smi", f"--query-gpu={self.QUERY}", "--format=csv,noheader,nounits"],
+                    capture_output=True, text=True, timeout=3, creationflags=self.flags,
+                ).stdout.strip().splitlines()[0]
+                p = [x.strip() for x in out.split(",")]
+                self.data = {
+                    "name": p[0], "util": self._f(p[1]), "temp": self._f(p[2]),
+                    "mem_used": self._f(p[3]), "mem_total": self._f(p[4]),
+                    "power": self._f(p[5]), "power_limit": self._f(p[6]),
+                    "clock": self._f(p[7]),
+                }
+                time.sleep(1)
+            except Exception:
+                self.data = None
+                time.sleep(10)  # no NVIDIA tools: don't spawn a failing process every second
+
+
+class SlowPoller(threading.Thread):
+    """Calls that take milliseconds each (memory, page file, disk capacity, process
+    count) run here so they never stall a UI frame. Results are swapped in as whole
+    objects, so the UI thread always reads a consistent value."""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.vm = psutil.virtual_memory()
+        self.swap = psutil.swap_memory()
+        self.disks = []
+        self.nproc = 0
+
+    def _disks(self):
+        disks = []
+        for p in psutil.disk_partitions(all=False):
+            if "cdrom" in p.opts or not p.fstype:
+                continue
+            try:
+                disks.append((p.mountpoint.rstrip("\\"), psutil.disk_usage(p.mountpoint)))
+            except OSError:
+                pass
+        self.disks = disks
+        self.nproc = len(psutil.pids())
+
+    def run(self):
+        n = 0
+        while True:
+            try:
+                if n % 3 == 0:  # capacity and process count barely change
+                    self._disks()
+                self.vm = psutil.virtual_memory()
+                self.swap = psutil.swap_memory()
+            except Exception:
+                pass
+            n += 1
+            time.sleep(1)
+
+
+class NetPoller(threading.Thread):
+    """Network sampling. 1 sample/s normally; 10 samples/s (for the waveform) plus a
+    connection scan every 2 s only while the Network tab is open."""
+
+    LOG_MAX = math.log10(1 + 102400)  # log scale tops out at 100 MB/s
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.fast = False
+        self.wake = threading.Event()
+        self.wave_down = deque([0.0] * WAVE_N, maxlen=WAVE_N)
+        self.wave_up = deque([0.0] * WAVE_N, maxlen=WAVE_N)
+        self.seq = 0                       # bumps on every waveform sample
+        self.down = self.up = 0.0          # 1 s average rates
+        self.peak_down = self.peak_up = 0.0
+        self.total_recv = self.total_sent = 0
+        self.nic_view = []                 # immutable snapshot for the UI
+        self._nic_hist = {}
+        self._ifstats = {}
+        self.established = self.listening = self.udp = self.remote_hosts = 0
+        self.conn_top = []
+        self.conns_ready = False
+        self._names = {}
+
+    def set_fast(self, on):
+        if on != self.fast:
+            self.fast = on
+            self.wake.set()
+
+    @classmethod
+    def scaled(cls, rate):
+        """Bytes/s -> 0-100 on a log scale (1 KB/s ~ 6, 1 MB/s ~ 60, 100 MB/s = 100)."""
+        return min(100.0, 100 * math.log10(1 + rate / 1024) / cls.LOG_MAX)
+
+    def _pname(self, pid):
+        if not pid:
+            return "System"
+        name = self._names.get(pid)
+        if name is None:
+            try:
+                name = psutil.Process(pid).name().removesuffix(".exe")
+            except psutil.Error:
+                name = f"PID {pid}"
+            if len(self._names) > 500:
+                self._names.clear()
+            self._names[pid] = name
+        return name
+
+    def _connections(self):
+        conns = psutil.net_connections(kind="inet")
+        # loopback connections are programs talking to themselves on this PC, not network traffic
+        est = [c for c in conns if c.status == psutil.CONN_ESTABLISHED and c.raddr
+               and not (c.raddr.ip.startswith("127.") or c.raddr.ip == "::1")]
+        by = {}
+        for c in est:
+            name = self._pname(c.pid)
+            cnt, remote = by.get(name, (0, ""))
+            if not remote and c.raddr:
+                remote = f"{c.raddr.ip}:{c.raddr.port}"
+            by[name] = (cnt + 1, remote)
+        self.established = len(est)
+        self.listening = sum(1 for c in conns if c.status == psutil.CONN_LISTEN)
+        self.udp = sum(1 for c in conns if c.type == socket.SOCK_DGRAM)
+        self.remote_hosts = len({c.raddr.ip for c in est if c.raddr})
+        self.conn_top = sorted(((n, c, r) for n, (c, r) in by.items()), key=lambda e: -e[1])[:8]
+        self.conns_ready = True
+
+    def _second(self, per, ref, dt):
+        view = []
+        tot_d = tot_u = 0.0
+        for name, v in per.items():
+            old = ref.get(name)
+            if old is None:
+                continue
+            # clamp: counters can reset when an adapter reconnects
+            d = max(0, v.bytes_recv - old.bytes_recv) / dt
+            u = max(0, v.bytes_sent - old.bytes_sent) / dt
+            tot_d += d
+            tot_u += u
+            if "loopback" in name.lower():
+                continue
+            hd, hu = self._nic_hist.setdefault(
+                name, (deque([0.0] * HIST, maxlen=HIST), deque([0.0] * HIST, maxlen=HIST)))
+            hd.append(self.scaled(d))
+            hu.append(self.scaled(u))
+            st = self._ifstats.get(name)
+            if v.bytes_recv + v.bytes_sent == 0 or (st is not None and not st.isup):
+                continue
+            view.append((name, d, u, list(hd), list(hu), st.speed if st else 0, v.bytes_recv + v.bytes_sent))
+        view.sort(key=lambda e: (-(e[1] + e[2]), -e[6]))
+        self.down, self.up = tot_d, tot_u
+        self.peak_down = max(self.peak_down, tot_d)
+        self.peak_up = max(self.peak_up, tot_u)
+        self.nic_view = view
+
+    def run(self):
+        per = psutil.net_io_counters(pernic=True)
+        t = time.monotonic()
+        ref, ref_t = per, t
+        last_r = sum(v.bytes_recv for v in per.values())
+        last_s = sum(v.bytes_sent for v in per.values())
+        last_t = t
+        conn_t = stat_t = -1e9
+        while True:
+            t = time.monotonic()
+            try:
+                per = psutil.net_io_counters(pernic=True)
+                r = sum(v.bytes_recv for v in per.values())
+                s = sum(v.bytes_sent for v in per.values())
+                self.total_recv, self.total_sent = r, s
+                if self.fast:
+                    dt = max(t - last_t, 1e-3)
+                    self.wave_down.append(max(0, r - last_r) / dt)
+                    self.wave_up.append(max(0, s - last_s) / dt)
+                    self.seq += 1
+                last_r, last_s, last_t = r, s, t
+                if t - stat_t >= 5:
+                    self._ifstats = psutil.net_if_stats()
+                    stat_t = t
+                if t - ref_t >= 0.95:
+                    self._second(per, ref, t - ref_t)
+                    ref, ref_t = per, t
+                if self.fast and t - conn_t >= 2:
+                    self._connections()
+                    conn_t = t
+            except Exception:
+                pass
+            self.wake.wait(max(0.01, (0.1 if self.fast else 1.0) - (time.monotonic() - t)))
+            self.wake.clear()
+
+
+_ntdll = ctypes.WinDLL("ntdll")
+_ntdll.NtQuerySystemInformation.restype = ctypes.c_long
+
+
+def process_snapshot(_buf=[ctypes.create_string_buffer(1 << 20)]):
+    """Every process in ONE kernel call (~5 ms). psutil re-snapshots the whole system for
+    each attribute of each process, which costs ~2.5 s for 330 processes.
+    Returns {(pid, create_time): (name, cpu_time_100ns, private_working_set, threads)}."""
+    ret = ctypes.c_ulong()
+    while True:
+        buf = _buf[0]
+        st = _ntdll.NtQuerySystemInformation(5, buf, len(buf), ctypes.byref(ret))  # SystemProcessInformation
+        if st == -1073741820:  # STATUS_INFO_LENGTH_MISMATCH: grow and retry
+            _buf[0] = ctypes.create_string_buffer(max(ret.value, len(buf)) * 2)
+            continue
+        if st != 0:
+            raise OSError(f"NtQuerySystemInformation failed: 0x{st & 0xFFFFFFFF:08X}")
+        break
+    raw = buf.raw[:ret.value] if ret.value else buf.raw
+    base = ctypes.addressof(buf)
+    out, off = {}, 0
+    while True:  # SYSTEM_PROCESS_INFORMATION records, 64-bit layout
+        nxt, nthreads, priv_ws = struct.unpack_from("<IIq", raw, off)
+        create, user, kernel = struct.unpack_from("<qqq", raw, off + 32)
+        nlen, _, nptr = struct.unpack_from("<HHxxxxQ", raw, off + 56)
+        pid = struct.unpack_from("<Q", raw, off + 80)[0]
+        name = raw[nptr - base: nptr - base + nlen].decode("utf-16-le", "replace") if nptr else ""
+        out[(pid, create)] = (name, user + kernel, priv_ws, nthreads)
+        if not nxt:
+            return out
+        off += nxt
+
+
+class ProcPoller(threading.Thread):
+    """Per-program CPU and memory (grouped by name, like Task Manager's app groups).
+    Scans once a second, only while the Processes tab is open."""
+
+    N = HIST  # 60 samples x 1 s
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.active = False
+        self.wake = threading.Event()
+        self.rows = []
+        self.total_procs = self.total_threads = 0
+        self.ready = False
+        self._hist = {}
+        self._prev = None
+        self._prev_t = 0.0
+
+    def set_active(self, on):
+        if on != self.active:
+            self.active = on
+            self.wake.set()
+
+    def _scan(self, ncpu):
+        snap, now = process_snapshot(), time.monotonic()
+        prev, dt = self._prev, now - self._prev_t
+        self._prev, self._prev_t = snap, now
+        if prev is None or dt <= 0 or dt > 5:  # need two snapshots close together for CPU %
+            return False
+        scale = 100 / (dt * 1e7 * ncpu)  # 100 ns units -> % of the whole machine, like Task Manager
+        groups = {}
+        count = threads = 0
+        for key, (name, cpu_t, priv, nt) in snap.items():
+            if key[0] == 0:  # "System Idle Process" is idle time, not a process
+                continue
+            old = prev.get(key)
+            cpu = (cpu_t - old[1]) * scale if old else 0.0
+            name = name.removesuffix(".exe") or f"PID {key[0]}"
+            g = groups.get(name)
+            if g is None:
+                g = groups[name] = [0.0, 0, 0, 0]
+            g[0] += max(0.0, cpu)
+            g[1] += priv
+            g[2] += 1
+            g[3] += nt
+            count += 1
+            threads += nt
+        hist, rows = {}, []
+        for name, (cpu, mem, n, nt) in groups.items():
+            h = self._hist.get(name) or deque([0.0] * self.N, maxlen=self.N)
+            h.append(cpu)
+            hist[name] = h
+            rows.append((name, cpu, mem, n, nt, list(h)))
+        self._hist = hist
+        self.rows = rows
+        self.total_procs, self.total_threads = count, threads
+        return True
+
+    def run(self):
+        ncpu = psutil.cpu_count() or 1
+        while True:
+            if not self.active:
+                self.wake.wait()
+                self.wake.clear()
+                continue
+            t = time.monotonic()
+            try:
+                if self._scan(ncpu):
+                    self.ready = True
+            except Exception:
+                pass
+            self.wake.wait(max(0.1, 1.0 - (time.monotonic() - t)))
+            self.wake.clear()
+
+
+class SensorPoller(threading.Thread):
+    """CPU temperature from LibreHardwareMonitor's local web server (Options -> Remote
+    Web Server -> Run). Windows doesn't expose Ryzen temps to normal programs."""
+
+    CPU_KEYS = ("core (tctl/tdie)", "cpu package", "tctl/tdie", "tdie", "tctl", "package",
+                "core max", "core average")
+
+    def __init__(self, url):
+        super().__init__(daemon=True)
+        self.url = url
+        self.cpu_temp = None
+        self.ok = False
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # localhost: no proxy
+
+    @staticmethod
+    def _num(v):
+        try:
+            return float(v.split()[0].replace(",", "."))
+        except (ValueError, IndexError):
+            return None
+
+    @classmethod
+    def parse(cls, root):
+        found = {}
+
+        def walk(node, in_cpu):
+            cpu = in_cpu or "cpu" in (node.get("ImageURL") or "").lower()
+            val = node.get("Value") or ""
+            if cpu and "°C" in val:
+                found.setdefault((node.get("Text") or "").lower(), cls._num(val))
+            for ch in node.get("Children") or []:
+                walk(ch, cpu)
+        walk(root, False)
+        for k in cls.CPU_KEYS:
+            if found.get(k) is not None:
+                return found[k]
+        temps = [v for v in found.values() if v is not None]
+        return max(temps) if temps else None
+
+    def run(self):
+        while True:
+            try:
+                with self.opener.open(self.url, timeout=0.8) as r:
+                    self.cpu_temp = self.parse(json.load(r))
+                self.ok = self.cpu_temp is not None
+                time.sleep(2)
+            except Exception:
+                self.ok, self.cpu_temp = False, None
+                time.sleep(10)  # not running: check again occasionally
+
+
+class Recorder:
+    """Logs one row per second to Documents\\PULSE Logs\\pulse_<date>_<time>.csv."""
+
+    COLS = ("time,cpu_pct,cpu_mhz,cpu_temp_c,ram_pct,ram_used_gb,gpu_pct,gpu_temp_c,gpu_power_w,"
+            "vram_used_mb,net_down_Bps,net_up_Bps,disk_read_Bps,disk_write_Bps")
+
+    def __init__(self):
+        self.f = None
+        self.path = None
+        self.t0 = 0.0
+
+    @property
+    def active(self):
+        return self.f is not None
+
+    @staticmethod
+    def folder():
+        try:
+            import winreg
+            k = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                               r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders")
+            docs = os.path.expandvars(winreg.QueryValueEx(k, "Personal")[0])
+        except OSError:
+            docs = os.path.expanduser("~/Documents")
+        return os.path.join(docs, "PULSE Logs")
+
+    def start(self):
+        d = self.folder()
+        os.makedirs(d, exist_ok=True)
+        self.path = os.path.join(d, time.strftime("pulse_%Y-%m-%d_%H%M%S.csv"))
+        self.f = open(self.path, "w", newline="", encoding="utf-8")
+        self.f.write(self.COLS + "\n")
+        self.t0 = time.monotonic()
+
+    def write(self, s):
+        g = s.gpu or {}
+        f = lambda v, p=1: "" if v is None else f"{v:.{p}f}"  # noqa: E731
+        row = (time.strftime("%Y-%m-%d %H:%M:%S"), f(s.cpu), f(s.freq, 0), f(s.cpu_temp),
+               f(s.vm.percent), f(s.vm.used / 2**30, 2), f(g.get("util")), f(g.get("temp")),
+               f(g.get("power")), f(g.get("mem_used"), 0), f(s.down, 0), f(s.up, 0),
+               f(s.dread, 0), f(s.dwrite, 0))
+        self.f.write(",".join(row) + "\n")
+        self.f.flush()
+
+    def stop(self):
+        if self.f:
+            self.f.close()
+            self.f = None
+
+
+# ---------------------------------------------------------------- settings
+SETTINGS_PATH = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "PULSE", "settings.json")
+DEFAULTS = {
+    "geometry": None, "mini_geometry": None, "maximized": False,
+    "tab": "overview", "pinned": False, "mini": False, "proc_sort": "cpu",
+    "lhm_url": "http://localhost:8085/data.json",
+    # alert limits; an alert fires after 3 consecutive seconds at or above the limit
+    "alerts": {"cpu_load": 95, "cpu_temp": 90, "gpu_temp": 83, "ram": 90, "vram": 95, "disk": 95},
+}
+
+
+def load_settings():
+    cfg = json.loads(json.dumps(DEFAULTS))  # deep copy
+    try:
+        with open(SETTINGS_PATH, encoding="utf-8") as f:
+            saved = json.load(f)
+        for k, v in saved.items():
+            if k == "alerts" and isinstance(v, dict):
+                cfg["alerts"].update({a: b for a, b in v.items() if isinstance(b, (int, float))})
+            elif k in cfg:
+                cfg[k] = v
+    except (OSError, ValueError):
+        pass
+    return cfg
+
+
+def save_settings(cfg):
+    try:
+        os.makedirs(os.path.dirname(SETTINGS_PATH), exist_ok=True)
+        tmp = SETTINGS_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2)
+        os.replace(tmp, SETTINGS_PATH)
+    except OSError:
+        pass
+
+
+def safe_geometry(geom, default):
+    """Saved geometry, nudged back on-screen if a monitor was unplugged since."""
+    m = re.match(r"^(\d+)x(\d+)\+(-?\d+)\+(-?\d+)$", geom or "")
+    if not m:
+        return default
+    w, h, x, y = map(int, m.groups())
+    try:
+        gsm = ctypes.windll.user32.GetSystemMetrics
+        vx, vy, vw, vh = gsm(76), gsm(77), gsm(78), gsm(79)  # virtual screen (all monitors)
+        x = min(max(x, vx - w + 120), vx + vw - 120)
+        y = min(max(y, vy), vy + vh - 80)
+    except Exception:
+        pass
+    return f"{w}x{h}+{x}+{y}"
+
+
+class Layered:
+    """Canvas wrapper: items are tagged 's' (static, redrawn per sample) or
+    'a' (animated, redrawn every frame). In 'a' mode static draws are skipped."""
+
+    def __init__(self, cv):
+        self.cv = cv
+        self.cur = "s"
+        self.mode = "both"
+        self.extra = ()  # extra tags added to every item created (e.g. "overlay")
+
+    def __getattr__(self, name):
+        fn = getattr(self.cv, name)
+        if not name.startswith("create_"):
+            return fn
+
+        def make(*a, **k):
+            if self.mode != "both" and self.cur != self.mode:
+                return None
+            extra = k.pop("tags", ())
+            k["tags"] = (self.cur,) + ((extra,) if isinstance(extra, str) else tuple(extra)) + self.extra
+            return fn(*a, **k)
+        return make
+
+
+class Stats:
+    def __init__(self, lhm_url=DEFAULTS["lhm_url"]):
+        self.cpu_name = self._cpu_name()
+        self.cpu_temp = None
+        self.sensors = SensorPoller(lhm_url)
+        self.sensors.start()
+        self.procs = ProcPoller()
+        self.procs.start()
+        self.cpu_hist = deque([0] * HIST, maxlen=HIST)
+        self.gpu_hist = deque([0] * HIST, maxlen=HIST)
+        self.ram_hist = deque([0] * HIST, maxlen=HIST)
+        self.down_hist = deque([0] * HIST, maxlen=HIST)
+        self.up_hist = deque([0] * HIST, maxlen=HIST)
+        self.cores = []
+        self.core_hist = []
+        self.gpu_rows = {k: deque([0] * HIST, maxlen=HIST) for k in ("UTIL", "TEMP", "POWER", "VRAM")}
+        self.cpu = 0
+        self.freq = 0
+        self.slow = SlowPoller()
+        self.slow.start()
+        self.net = NetPoller()
+        self.net.start()
+        self.vm, self.swap = self.slow.vm, self.slow.swap
+        self.disks = []
+        self.nproc = 0
+        self.down = self.up = 0
+        self.dread = self.dwrite = 0
+        self._dio = psutil.disk_io_counters()
+        self._t = time.monotonic()  # monotonic: immune to system clock changes
+        psutil.cpu_percent(percpu=True)
+        self.clock = CpuClock()
+        self.gpu = None
+        self.gpu_poller = None
+        try:
+            self.nvml = NVML()
+        except Exception:
+            self.nvml = None
+            self.gpu_poller = GPUPoller()
+            self.gpu_poller.start()
+        self._t -= 1.0  # first frame samples immediately
+
+    @staticmethod
+    def _cpu_name():
+        try:
+            import winreg
+            k = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                               r"HARDWARE\DESCRIPTION\System\CentralProcessor\0")
+            return winreg.QueryValueEx(k, "ProcessorNameString")[0].strip()
+        except Exception:
+            return platform.processor() or "CPU"
+
+    def update(self):
+        now = time.monotonic()
+        dt = max(now - self._t, 1e-3)
+        self._t = now
+
+        self.cores = psutil.cpu_percent(percpu=True)
+        self.cpu = sum(self.cores) / len(self.cores)
+        if not self.core_hist:
+            self.core_hist = [deque([0] * HIST, maxlen=HIST) for _ in self.cores]
+        for hist, v in zip(self.core_hist, self.cores):
+            hist.append(v)
+        self.freq = self.clock.read()
+        self.cpu_temp = self.sensors.cpu_temp
+        self.cpu_hist.append(self.cpu)
+
+        sp = self.slow
+        self.vm, self.swap = sp.vm, sp.swap
+        self.ram_hist.append(self.vm.percent)
+
+        self.down, self.up = self.net.down, self.net.up
+        self.down_hist.append(self.down)
+        self.up_hist.append(self.up)
+
+        dio = psutil.disk_io_counters()
+        if dio and self._dio:
+            self.dread = max(0, dio.read_bytes - self._dio.read_bytes) / dt
+            self.dwrite = max(0, dio.write_bytes - self._dio.write_bytes) / dt
+        self._dio = dio
+
+        self.disks = sp.disks
+        self.nproc = sp.nproc
+
+        if self.nvml:
+            try:
+                self.gpu = self.nvml.read()
+            except Exception:
+                self.gpu = None
+        else:
+            self.gpu = self.gpu_poller.data
+        g = self.gpu or {}
+        self.gpu_hist.append(g.get("util") or 0)
+        pl = g.get("power_limit") or 1
+        mt = g.get("mem_total") or 1
+        for key, val in (("UTIL", g.get("util") or 0), ("TEMP", min(max(((g.get("temp") or 30) - 30) / 60 * 100, 0), 100)),
+                         ("POWER", (g.get("power") or 0) / pl * 100),
+                         ("VRAM", (g.get("mem_used") or 0) / mt * 100)):
+            self.gpu_rows[key].append(val)
+
+
+# ---------------------------------------------------------------- drawing
+def animated(fn):
+    """Primitives that move between samples. During a full redraw the call is recorded,
+    so in-between frames replay just these instead of re-running the whole layout."""
+    def wrapper(self, *a, **k):
+        if self.c.mode == "both":
+            self.anim_calls.append((fn, a, k))
+        return fn(self, *a, **k)
+    return wrapper
+
+
+class App:
+    MIN_FULL = (1000, 680)
+    TABS = (("overview", "Overview", CYAN), ("network", "Network", AMBER), ("processes", "Processes", VIOLET))
+
+    def __init__(self):
+        self.cfg = load_settings()
+        self.root = tk.Tk()
+        self.root.title("PULSE  -  Hardware Monitor")
+        self.root.minsize(*self.MIN_FULL)
+        self.root.geometry(safe_geometry(self.cfg["geometry"], "1100x760"))
+        self.root.configure(bg=BG)
+        self.hwnd = None
+        self._dark_titlebar()
+        if self.cfg["maximized"]:
+            self.root.state("zoomed")
+        self.cv = tk.Canvas(self.root, bg=BG, highlightthickness=0)
+        self.cv.pack(fill="both", expand=True)
+        self.c = Layered(self.cv)
+        self.s = Stats(self.cfg["lhm_url"])
+        self.boot = psutil.boot_time()
+        self.host = f"{platform.node()}  ·  {platform.system()} {platform.release()}"
+        self.eased = {}
+        self.imgs = []
+        self.anim_calls = []
+        self.dt = 0.033
+        self.frac = 0.0
+        self._size = None
+        self._last_frame = time.monotonic()
+        # tabs (launch with --network / --processes to open on that tab)
+        names = [t[0] for t in self.TABS]
+        self.tab = self.cfg["tab"] if self.cfg["tab"] in names else "overview"
+        for n in names:
+            if f"--{n}" in sys.argv:
+                self.tab = n
+        self.hits = []  # clickable regions: (x0, y0, x1, y1, action)
+        self.cv.bind("<Button-1>", self.on_click)
+        self.cv.bind("<Motion>", self.on_motion)
+        for i, n in enumerate(names):
+            self.root.bind(str(i + 1), lambda e, n=n: self.set_tab(n))
+        self.root.bind("<Control-Tab>", lambda e: self.cycle_tab())
+        for key, fn in (("t", self.toggle_pin), ("m", self.toggle_mini), ("l", self.toggle_rec)):
+            self.root.bind(key, lambda e, fn=fn: fn())
+            self.root.bind(key.upper(), lambda e, fn=fn: fn())
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        # modes
+        self.pinned = False
+        self.mini = False
+        self.full_geom = None
+        self.recorder = Recorder()
+        self.rec_error = ""
+        self.procs_sort = self.cfg["proc_sort"] if self.cfg["proc_sort"] in ("cpu", "mem") else "cpu"
+        # alerts
+        self.alerts = []
+        self._alert_count = {}
+        self._alerted = set()
+        # waveform
+        self.wave_geom = None
+        self.wave_imgs = ()
+        self._wave_seq = -1
+        self._wave_pal = {}
+        self._dismissed = set()
+        self.set_pin(self.cfg["pinned"])
+        if self.cfg["mini"] or "--mini" in sys.argv:
+            self.toggle_mini()
+        self.frame()
+
+    # ---- interaction
+    def add_hit(self, x0, y0, x1, y1, action):
+        self.hits.append((x0, y0, x1, y1, action))
+
+    def _hit_at(self, x, y):
+        for x0, y0, x1, y1, action in reversed(self.hits):
+            if x0 <= x <= x1 and y0 <= y <= y1:
+                return action
+        return None
+
+    def on_click(self, e):
+        action = self._hit_at(e.x, e.y)
+        if action:
+            action()
+
+    def on_motion(self, e):
+        want = "hand2" if self._hit_at(e.x, e.y) else ""
+        if self.cv.cget("cursor") != want:
+            self.cv.configure(cursor=want)
+
+    def set_tab(self, name):
+        if name != self.tab:
+            self.tab = name
+            self._size = None  # forces a full redraw next frame
+
+    def cycle_tab(self):
+        names = [t[0] for t in self.TABS]
+        self.set_tab(names[(names.index(self.tab) + 1) % len(names)])
+
+    def set_sort(self, key):
+        self.procs_sort = key
+        self._size = None
+
+    def set_pin(self, on):
+        self.pinned = on
+        self.root.attributes("-topmost", self.pinned or self.mini)
+        self.root.after_idle(self._dark_titlebar)  # after Tk applies pending geometry
+        self._size = None
+
+    def toggle_pin(self):
+        self.set_pin(not self.pinned)
+
+    def toggle_mini(self):
+        if not self.mini:
+            if self.root.state() == "zoomed":
+                self.root.state("normal")
+            self.full_geom = self.root.geometry()
+            self.mini = True
+            self.root.minsize(300, 190)
+            self.root.geometry(safe_geometry(self.cfg["mini_geometry"], "380x236"))
+        else:
+            self.cfg["mini_geometry"] = self.root.geometry()
+            self.mini = False
+            self.root.minsize(*self.MIN_FULL)
+            self.root.geometry(self.full_geom or "1100x760")
+        self.root.attributes("-topmost", self.pinned or self.mini)  # mini floats on top
+        self.root.after_idle(self._dark_titlebar)  # after Tk applies the new geometry
+        self._size = None
+
+    def toggle_rec(self):
+        if self.recorder.active:
+            self.recorder.stop()
+        else:
+            try:
+                self.recorder.start()
+                self.rec_error = ""
+            except OSError as e:
+                self.rec_error = f"Can't start log: {e.strerror or e}"
+        self._size = None
+
+    def on_close(self):
+        cfg = self.cfg
+        zoomed = self.root.state() == "zoomed"
+        cfg.update(tab=self.tab, pinned=self.pinned, mini=self.mini, proc_sort=self.procs_sort,
+                   maximized=zoomed and not self.mini)
+        if self.mini:
+            cfg["mini_geometry"] = self.root.geometry()
+            if self.full_geom:
+                cfg["geometry"] = self.full_geom
+        elif not zoomed:
+            cfg["geometry"] = self.root.geometry()
+        save_settings(cfg)
+        self.recorder.stop()
+        self.root.destroy()
+
+    def flash_taskbar(self):
+        """Blink the taskbar button until the window is brought forward."""
+        class FLASHWINFO(ctypes.Structure):
+            _fields_ = [("cbSize", ctypes.c_uint), ("hwnd", ctypes.c_void_p), ("dwFlags", ctypes.c_uint),
+                        ("uCount", ctypes.c_uint), ("dwTimeout", ctypes.c_uint)]
+        try:
+            fi = FLASHWINFO(ctypes.sizeof(FLASHWINFO), self.hwnd, 0x2 | 0xC, 0, 0)  # TRAY | TIMERNOFG
+            ctypes.windll.user32.FlashWindowEx(ctypes.byref(fi))
+        except Exception:
+            pass
+
+    # ---- per-sample work (alerts, logging)
+    def after_sample(self):
+        s, lim = self.s, self.cfg["alerts"]
+        checks = [("cpu_load", "cpu_load", f"CPU load {s.cpu:.0f}%", s.cpu),
+                  ("ram", "ram", f"RAM {s.vm.percent:.0f}% used", s.vm.percent)]
+        if s.cpu_temp is not None:
+            checks.append(("cpu_temp", "cpu_temp", f"CPU temp {s.cpu_temp:.0f} °C", s.cpu_temp))
+        g = s.gpu
+        if g:
+            if g.get("temp") is not None:
+                checks.append(("gpu_temp", "gpu_temp", f"GPU temp {g['temp']:.0f} °C", g["temp"]))
+            if g.get("mem_used") is not None and g.get("mem_total"):
+                v = g["mem_used"] / g["mem_total"] * 100
+                checks.append(("vram", "vram", f"VRAM {v:.0f}% used", v))
+        for name, u in s.disks:
+            checks.append((f"disk {name}", "disk", f"Drive {name} {u.percent:.0f}% full", u.percent))
+        active, keys = [], set()
+        for key, kind, text, val in checks:
+            limit = lim.get(kind)
+            if limit is None or val < limit:
+                self._alert_count.pop(key, None)
+                continue
+            n = self._alert_count[key] = self._alert_count.get(key, 0) + 1
+            if n >= 3:  # sustained, not a one-second spike
+                active.append(f"{text}   ·   limit {limit:g}")
+                keys.add(key)
+        if keys - self._alerted and self.root.focus_displayof() is None:
+            self.flash_taskbar()
+        self._alerted = keys
+        self._dismissed &= keys  # a cleared alert can pop up again next time
+        self.alerts = active
+        if self.recorder.active:
+            try:
+                self.recorder.write(s)
+            except (OSError, ValueError):
+                self.recorder.stop()
+                self.rec_error = "Logging stopped: couldn't write the file"
+
+    # ---- header
+    def draw_tabs(self, W):
+        tw, th, gap = 130, 32, 6
+        x = W / 2 - (len(self.TABS) * tw + (len(self.TABS) - 1) * gap) / 2
+        y = 18
+        for i, (name, title, accent) in enumerate(self.TABS):
+            tx = x + i * (tw + gap)
+            active = name == self.tab
+            self.rrect(tx, y, tw, th, 16, TRACK if active else CARD, CARD_EDGE)
+            self.c.create_oval(tx + 18, y + th / 2 - 3, tx + 24, y + th / 2 + 3,
+                               fill=accent if active else MUTED, outline="")
+            self.text(tx + 32, y + th / 2, title.upper(), 9, TEXT if active else MUTED, True)
+            self.text(tx + tw - 16, y + th / 2, str(i + 1), 8, MUTED, False, "e")
+            self.add_hit(tx, y, tx + tw, y + th, lambda n=name: self.set_tab(n))
+
+    def pill(self, x, y, w, h, label, active, color, action, outline=None):
+        self.rrect(x, y, w, h, h / 2, TRACK if active else CARD, outline or CARD_EDGE)
+        self.text(x + w / 2, y + h / 2, label, 8, color if active else MUTED, True, "center")
+        self.add_hit(x, y, x + w, y + h, action)
+
+    def draw_header_right(self, W):
+        pad = 22
+        up = int(time.time() - self.boot)
+        d, rem = divmod(up, 86400)
+        hh, rem = divmod(rem, 3600)
+        self.text(W - pad, 27, time.strftime("%H:%M:%S"), 11, TEXT, False, "e", NUM)
+        self.text(W - pad, 45, f"UP {d}d {hh:02d}h {rem // 60:02d}m", 7, MUTED, True, "e")
+        rec = self.recorder.active
+        if rec:
+            el = int(time.monotonic() - self.recorder.t0)
+            rec_label = f"●  {el // 60}:{el % 60:02d}"
+        else:
+            rec_label = "●  REC"
+        x = W - pad - 92
+        for label, active, color, action, w, outline in (
+                ("MINI", False, TEXT, self.toggle_mini, 54, None),
+                ("PIN", self.pinned, CYAN, self.toggle_pin, 48, None),
+                (rec_label, rec, HOT, self.toggle_rec, 70, HOT if rec else None)):
+            x -= w
+            self.pill(x, 21, w, 26, label, active, color, action, outline)
+            x -= 6
+
+    def ease(self, key, target):
+        cur = self.eased.get(key, target)
+        cur += (target - cur) * (1 - math.exp(-self.dt * 10))
+        self.eased[key] = cur
+        return cur
+
+    def _dark_titlebar(self):
+        try:
+            if self.hwnd is None:
+                self.root.update()  # window must exist before its handle can be read
+                self.hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id())
+            hwnd = self.hwnd
+            dwm = ctypes.windll.dwmapi.DwmSetWindowAttribute
+            one = ctypes.byref(ctypes.c_int(1))
+            if dwm(hwnd, 20, one, 4) != 0:                             # dark mode
+                dwm(hwnd, 19, one, 4)                                  # pre-20H1 builds
+            dwm(hwnd, 35, ctypes.byref(ctypes.c_int(0x00100C0A)), 4)   # caption colour (Win11)
+            # nudge the frame so Windows repaints the title bar
+            # SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
+            ctypes.windll.user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020)
+        except Exception:
+            pass
+
+    # ---- primitives
+    def text(self, x, y, s, size=10, color=TEXT, bold=False, anchor="w", font=UI):
+        self.c.create_text(x, y, text=s, fill=color, anchor=anchor,
+                           font=(font, size, "bold" if bold else "normal"))
+
+    def label(self, x, y, s, color=MUTED, anchor="w"):
+        self.text(x, y, s.upper(), 8, color, True, anchor)
+
+    def card(self, x, y, w, h, accent, title, sub=""):
+        self.rrect(x, y, w, h, 16, CARD, CARD_EDGE)
+        self.c.create_oval(x + 22, y + 24, x + 30, y + 32, fill=accent, outline="")
+        self.text(x + 40, y + 28, title.upper(), 10, TEXT, True)
+        if sub:
+            self.text(x + w - 22, y + 28, sub, 9, MUTED, anchor="e")
+
+    def rrect(self, x, y, w, h, r, fill, outline=""):
+        pts = [x + r, y, x + w - r, y, x + w, y, x + w, y + r, x + w, y + h - r, x + w, y + h,
+               x + w - r, y + h, x + r, y + h, x, y + h, x, y + h - r, x, y + r, x, y]
+        self.c.create_polygon(pts, smooth=True, fill=fill, outline=outline)
+
+    @animated
+    def ring(self, key, cx, cy, r, val, color, big, small=""):
+        w = max(8, r // 6)
+        self.c.cur = "a"
+        val = self.ease(key, val)
+        self.c.create_arc(cx - r, cy - r, cx + r, cy + r, start=0, extent=359.9,
+                          style="arc", outline=TRACK, width=w)
+        if val > 0.3:
+            self.c.create_arc(cx - r, cy - r, cx + r, cy + r, start=90, extent=-min(val, 100) * 3.599,
+                              style="arc", outline=color, width=w)
+        self.c.cur = "s"
+        self.text(cx, cy - 4, big, int(r / 2.6), TEXT, False, "center", NUM)
+        if small:
+            self.text(cx, cy + r * 0.42, small, 9, MUTED, False, "center")
+
+    @animated
+    def bar(self, key, x, y, w, h, val, color, bg=TRACK):
+        self.c.cur = "a"
+        val = self.ease(key, val)
+        self.rrect(x, y, w, h, h / 2, bg)
+        fw = max(h, w * min(val, 100) / 100)
+        if val > 0.3:
+            self.rrect(x, y, fw, h, h / 2, color)
+        self.c.cur = "s"
+
+    @animated
+    def spark(self, x, y, w, h, data, color, maxv=100, bg=CARD):
+        for i in range(1, 4):  # faint grid: static layer, never changes between samples
+            gy = y + h * i / 4
+            self.c.create_line(x, gy, x + w, gy, fill=GRID)
+        self.c.cur = "a"
+        data = list(data)
+        n = len(data)
+        step = w / (n - 1)
+        # points glide left between samples; the newest one enters at the right edge
+        pts = [(x + step * (i + 1 - self.frac), y + h - h * min(v / maxv, 1)) for i, v in enumerate(data)]
+        out = []
+        for k, (px, py) in enumerate(pts):
+            if px > x + w:
+                ppx, ppy = pts[k - 1]
+                out.append((x + w, ppy + (py - ppy) * (x + w - ppx) / (px - ppx)))
+                break
+            out.append((px, py))
+        if out[0][0] > x or len(out) < 2:
+            out.insert(0, (x, out[0][1]))
+        flat = [c for p in out for c in p]
+        self.c.create_polygon([x, y + h] + flat + [out[-1][0], y + h],
+                              fill=blend(color, bg, 0.18), outline="")
+        self.c.create_line(flat, fill=color, width=2, smooth=True, splinesteps=2)
+        ex, ey = out[-1]
+        self.c.create_oval(ex - 3, ey - 3, ex + 3, ey + 3, fill=color, outline="")
+        self.c.cur = "s"
+
+    def heat(self, x, y, w, h, rows, labels=None, gutter=0):
+        """Heat map: one row per series, one column per sample (0-100 scale)."""
+        nr = len(rows)
+        if not nr or self.c.mode == "a":  # static layer: only built when a new sample arrives
+            return
+        gw = max(HIST, int(w - gutter))
+        zy = max(1, int(h // nr))
+        # build the image at its final width (column px -> sample), then stretch rows vertically
+        ns = len(rows[0])  # samples per row
+        cols = [px * ns // gw for px in range(gw)]
+        lut = HEAT_LUT
+        img = tk.PhotoImage(width=gw, height=nr)
+        rowstr = []
+        for data in rows:
+            c = [lut[min(100, max(0, int(v)))] for v in data]
+            rowstr.append("{" + " ".join([c[i] for i in cols]) + "}")
+        img.put(" ".join(rowstr))
+        big = img.zoom(1, zy)
+        self.imgs += [img, big]  # keep references alive
+        self.c.create_image(x + w - gw, y, image=big, anchor="nw")
+        if labels:
+            for r, name in enumerate(labels):
+                self.text(x, y + r * zy + zy / 2, name, 7, MUTED, True)
+
+    def heat_legend(self, right, y):
+        n, w = 20, 70
+        for i in range(n):
+            self.c.create_rectangle(right - w + i * w / n, y - 3, right - w + (i + 1) * w / n, y + 3,
+                                    fill=heat_color(i / (n - 1)), outline="")
+
+    def stat(self, x, y, name, value, color=TEXT):
+        self.label(x, y, name)
+        self.text(x, y + 20, value, 15, color, False, "w", NUM)
+
+    # ---- panels
+    def draw_cpu(self, x, y, w, h):
+        s = self.s
+        col = load_color(s.cpu, CYAN)
+        self.card(x, y, w, h, CYAN, "CPU", s.cpu_name.replace("Processor", "").replace("  ", " ").strip())
+        r = min(66, (h - 100) // 2)
+        cx, cy = x + 28 + r, y + 62 + (h - 62) // 2 - 6
+        self.ring("cpu", cx, cy, r, s.cpu, col, f"{s.cpu:.0f}%", "TOTAL LOAD")
+        rx = cx + r + 34
+        rw = x + w - 24 - rx
+        self.stat(rx, y + 56, "CLOCK", f"{s.freq / 1000:.2f} GHz")
+        t = s.cpu_temp
+        if t is None:  # needs LibreHardwareMonitor's web server
+            self.stat(rx + rw * 0.36, y + 56, "TEMP", "N/A", MUTED)
+        else:
+            self.stat(rx + rw * 0.36, y + 56, "TEMP", f"{t:.0f} °C", HOT if t >= 90 else WARN if t >= 80 else TEXT)
+        self.stat(rx + rw * 0.68, y + 56, "THREADS", str(len(s.cores)))
+        body = h - 108 - 22 - 24
+        sh = max(30, int(body * 0.36))
+        self.spark(rx, y + 108, rw, sh, s.cpu_hist, col)
+        # per-thread heat map (rows = threads, columns = last 60 s)
+        by = y + 108 + sh + 22
+        bh = y + h - 24 - by
+        self.label(rx, by - 10, "PER-THREAD HEAT  ·  60 S")
+        self.heat(rx, by, rw, bh, s.core_hist)
+        self.heat_legend(rx + rw, by - 10)
+
+    def draw_gpu(self, x, y, w, h):
+        g = self.s.gpu
+        name = g["name"].replace("NVIDIA ", "") if g else "No NVIDIA GPU detected"
+        self.card(x, y, w, h, MAGENTA, "GPU", name)
+        if not g:
+            self.text(x + w / 2, y + h / 2, "nvidia-smi unavailable", 11, MUTED, anchor="center")
+            return
+        util = g["util"] or 0
+        col = load_color(util, MAGENTA)
+        r = min(66, (h - 100) // 2)
+        cx, cy = x + 28 + r, y + 62 + (h - 62) // 2 - 6
+        self.ring("gpu", cx, cy, r, util, col, f"{util:.0f}%", "UTILISATION")
+        rx = cx + r + 34
+        rw = x + w - 24 - rx
+        t = g["temp"] or 0
+        tcol = HOT if t >= 83 else WARN if t >= 75 else TEXT
+        self.stat(rx, y + 56, "TEMP", f"{t:.0f} °C", tcol)
+        self.stat(rx + rw * 0.36, y + 56, "POWER", f"{(g['power'] or 0):.0f} W")
+        self.stat(rx + rw * 0.68, y + 56, "CLOCK", f"{(g['clock'] or 0):.0f} MHz")
+        sh = max(40, h - 108 - 24 - 62 - 24)
+        self.label(rx, y + 102, "GPU HEAT  ·  60 S  ·  TEMP 30-90 °C")
+        self.heat_legend(rx + rw, y + 102)
+        self.heat(rx, y + 114, rw, sh - 6, list(self.s.gpu_rows.values()),
+                  labels=list(self.s.gpu_rows.keys()), gutter=44)
+        # VRAM
+        by = y + 108 + sh + 24
+        used, tot = g["mem_used"] or 0, g["mem_total"] or 1
+        self.label(rx, by, "VRAM")
+        self.text(rx + rw, by, f"{used / 1024:.1f} / {tot / 1024:.1f} GB", 9, MUTED, anchor="e")
+        self.bar("vram", rx, by + 14, rw, 10, used / tot * 100, load_color(used / tot * 100, MAGENTA))
+        if g["power_limit"]:
+            power = g["power"] or 0
+            pw = power / g["power_limit"] * 100
+            self.label(rx, by + 38, "POWER DRAW")
+            self.text(rx + rw, by + 38, f"{power:.0f} / {g['power_limit']:.0f} W", 9, MUTED, anchor="e")
+            self.bar("gpu_power", rx, by + 52, rw, 10, pw, load_color(pw, MAGENTA))
+
+    def draw_mem(self, x, y, w, h):
+        s = self.s
+        vm = s.vm
+        col = load_color(vm.percent, VIOLET)
+        self.card(x, y, w, h, VIOLET, "Memory", f"{vm.total / 2**30:.0f} GB")
+        r = 46
+        cx, cy = x + 28 + r, y + 56 + r + 6
+        self.ring("mem", cx, cy, r, vm.percent, col, f"{vm.percent:.0f}%")
+        tx = cx + r + 26
+        self.stat(tx, y + 58, "IN USE", f"{vm.used / 2**30:.1f} GB")
+        self.stat(tx, y + 104, "AVAILABLE", f"{vm.available / 2**30:.1f} GB")
+        sy = cy + r + 22
+        sh = max(30, y + h - 24 - 50 - sy)
+        self.spark(x + 24, sy, w - 48, sh, s.ram_hist, col)
+        sw = s.swap
+        by = y + h - 40
+        self.label(x + 24, by, "PAGE FILE")
+        self.text(x + w - 24, by, f"{sw.used / 2**30:.1f} / {sw.total / 2**30:.1f} GB", 9, MUTED, anchor="e")
+        self.bar("swap", x + 24, by + 14, w - 48, 8, sw.percent, VIOLET)
+
+    def draw_disk(self, x, y, w, h):
+        s = self.s
+        self.card(x, y, w, h, LIME, "Storage")
+        self.label(x + 24, y + 56, "READ")
+        self.text(x + 24, y + 74, fmt_bytes(s.dread, True), 13, TEXT, False, "w", NUM)
+        self.label(x + w / 2, y + 56, "WRITE")
+        self.text(x + w / 2, y + 74, fmt_bytes(s.dwrite, True), 13, TEXT, False, "w", NUM)
+        row = y + 112
+        avail = y + h - 16 - row
+        step = min(52, avail // max(1, min(len(s.disks), 5)))
+        for name, u in s.disks[:5]:
+            self.text(x + 24, row, name, 11, TEXT, True)
+            self.text(x + w - 24, row, f"{fmt_bytes(u.used)} / {fmt_bytes(u.total)}", 9, MUTED, anchor="e")
+            self.bar("disk " + name, x + 24, row + 14, w - 48, 8, u.percent, load_color(u.percent, LIME))
+            row += step
+
+    def draw_net(self, x, y, w, h):
+        s = self.s
+        self.card(x, y, w, h, AMBER, "Network")
+        peak = max(max(s.down_hist), max(s.up_hist), 256 * 1024)
+        half = (h - 56 - 16) / 2
+        for i, (name, rate, hist, glyph) in enumerate(
+                (("DOWNLOAD", s.down, s.down_hist, "▼"), ("UPLOAD", s.up, s.up_hist, "▲"))):
+            top = y + 52 + i * half
+            colr = AMBER if i == 0 else CYAN
+            self.text(x + 24, top + 8, f"{glyph}  {name}", 8, MUTED, True)
+            self.text(x + w - 24, top + 8, fmt_bytes(rate, True), 14, TEXT, False, "e", NUM)
+            self.spark(x + 24, top + 26, w - 48, half - 40, hist, colr, peak)
+
+    # ---- network tab
+    def tile(self, x, y, w, h, label, value, sub, accent):
+        self.rrect(x, y, w, h, 14, CARD, CARD_EDGE)
+        self.c.create_oval(x + 18, y + 19, x + 24, y + 25, fill=accent, outline="")
+        self.label(x + 32, y + 22, label)
+        self.text(x + 18, y + 50, value, 17, TEXT, False, "w", NUM)
+        self.text(x + 18, y + 72, sub, 8, MUTED)
+
+    def draw_network(self, W, H):
+        n = self.s.net
+        pad, gap, top = 22, 16, 64
+        th = 88
+        tiles = (
+            ("Download", fmt_bytes(n.down, True), "current, 1 s average", AMBER),
+            ("Upload", fmt_bytes(n.up, True), "current, 1 s average", CYAN),
+            ("Session peak", fmt_bytes(n.peak_down, True), f"▲ {fmt_bytes(n.peak_up, True)} up", MAGENTA),
+            ("Since boot", fmt_bytes(n.total_recv), f"▲ {fmt_bytes(n.total_sent)} sent", VIOLET),
+            ("Connections", str(n.established) if n.conns_ready else "…",
+             f"{n.listening} listening  ·  {n.udp} UDP", LIME),
+        )
+        tw = (W - 2 * pad - 4 * gap) / 5
+        for i, (lab, val, sub, col) in enumerate(tiles):
+            self.tile(pad + i * (tw + gap), top, tw, th, lab, val, sub, col)
+        y = top + th + gap
+        avail = H - y - pad
+        wh = int((avail - gap) * 0.56)
+        self.draw_wave_card(pad, y, W - 2 * pad, wh)
+        y2 = y + wh + gap
+        h2 = H - pad - y2
+        half = (W - 2 * pad - gap) / 2
+        self.draw_adapters(pad, y2, half, h2)
+        self.draw_conns(pad + half + gap, y2, half, h2)
+
+    def draw_wave_card(self, x, y, w, h):
+        self.card(x, y, w, h, AMBER, "Traffic waveform")
+        z = 8                                    # one "pixel" = 8x8 screen px (6 lit + 2 gap)
+        ix, iw = x + 24, w - 48
+        iy, ih = y + 52, h - 52 - 34
+        cols = min(int(iw // z), WAVE_N)
+        R = max(2, (int(ih // z) - 1) // 2)      # cells per half; +1 row for the centre axis
+        gw, gh = cols * z, (2 * R + 1) * z
+        ox, oy = ix + (iw - gw) // 2, iy + (ih - gh) // 2
+        self.wave_geom = (ox, oy, cols, R, z, x + w - 24, y + 28)
+        self.draw_wave()
+        # grid gaps drawn over the image give the LED-matrix look (static, above the image)
+        for c in range(1, cols):
+            gx = ox + c * z
+            self.c.create_line(gx, oy, gx, oy + gh, fill=CARD, width=2, tags="wgrid")
+        for r in range(1, 2 * R + 1):
+            gy = oy + r * z
+            self.c.create_line(ox, gy, ox + gw, gy, fill=CARD, width=2, tags="wgrid")
+        ly = oy + gh + 18
+        self.text(ox, ly, f"−{cols / 10:.0f} S", 8, MUTED, True)
+        self.text(ox + gw, ly, "NOW", 8, MUTED, True, "e")
+        self.text(ox + gw / 2 - 12, ly, "▲ DOWNLOAD", 8, AMBER, True, "e")
+        self.text(ox + gw / 2 + 12, ly, "▼ UPLOAD", 8, CYAN, True, "w")
+
+    def _wave_palette(self, R):
+        """Colours per (height level, age bucket): brighter with height, fading with age."""
+        pal = self._wave_pal.get(R)
+        if pal is None:
+            pal = []
+            for stops in (WAVE_DOWN, WAVE_UP):
+                levels = [None]
+                for k in range(1, R + 1):
+                    lit = ramp(stops, k / R)
+                    levels.append([blend(lit, UNLIT, 0.3 + 0.7 * b / 7) for b in range(8)])
+                pal.append(levels)
+            self._wave_pal[R] = pal
+        return pal
+
+    def draw_wave(self):
+        ox, oy, cols, R, z, sx, sy = self.wave_geom
+        n = self.s.net
+        d = list(n.wave_down)[-cols:]
+        u = list(n.wave_up)[-cols:]
+        scale = max(max(d), max(u), 64 * 1024)
+        rs = math.sqrt(scale)
+
+        def heights(vals):  # square-root scale; any traffic at all lights at least one cell
+            return [min(R, math.ceil(R * math.sqrt(v) / rs)) if v > 0 else 0 for v in vals]
+        hd, hu = heights(d), heights(u)
+        pd, pu = self._wave_palette(R)
+        ages = [i * 8 // cols for i in range(cols)]
+        rng = range(cols)
+        rows = []
+        for k in range(R, 0, -1):               # download half, top row = tallest level
+            lv = pd[k]
+            rows.append("{" + " ".join([lv[ages[i]] if hd[i] >= k else UNLIT for i in rng]) + "}")
+        rows.append("{" + " ".join([AXIS] * cols) + "}")
+        for k in range(1, R + 1):               # upload half, mirrored below the axis
+            lv = pu[k]
+            rows.append("{" + " ".join([lv[ages[i]] if hu[i] >= k else UNLIT for i in rng]) + "}")
+        img = tk.PhotoImage(width=cols, height=2 * R + 1)
+        img.put(" ".join(rows))
+        big = img.zoom(z, z)
+        self.wave_imgs = (img, big)
+        self.c.cur = "w"
+        self.c.create_image(ox, oy, image=big, anchor="nw")
+        self.text(sx, sy, f"AUTO SCALE  ·  TOP {fmt_bytes(scale, True)}  ·  10 SAMPLES/S", 8, MUTED, True, "e")
+        self.c.cur = "s"
+        self._wave_seq = n.seq
+
+    def draw_adapters(self, x, y, w, h):
+        nics = self.s.net.nic_view
+        self.card(x, y, w, h, CYAN, "Adapters", f"{len(nics)} active")
+        avail = h - 58 - 10
+        rows = max(1, int(avail // 52))
+        shown = nics[:rows]
+        rh = min(130, avail / max(1, len(shown)))   # fewer adapters -> taller heat strips
+        row = y + 58
+        if not nics:
+            self.text(x + w / 2, y + h / 2, "Waiting for adapter data…", 10, MUTED, anchor="center")
+        for name, down, up, hd, hu, speed, _ in shown:
+            self.text(x + 24, row, name if len(name) <= 30 else name[:29] + "…", 10, TEXT, True)
+            sp = f"   ·   {speed / 1000:g} Gb/s" if speed >= 1000 else (f"   ·   {speed} Mb/s" if speed else "")
+            self.text(x + w - 24, row, f"▼ {fmt_bytes(down, True)}    ▲ {fmt_bytes(up, True)}{sp}",
+                      9, MUTED, anchor="e")
+            self.heat(x + 24, row + 14, w - 48, rh - 30, [hd, hu], labels=["▼", "▲"], gutter=18)
+            row += rh
+
+    def draw_conns(self, x, y, w, h):
+        n = self.s.net
+        self.card(x, y, w, h, MAGENTA, "Connections by process",
+                  f"{n.remote_hosts} remote hosts" if n.conns_ready else "")
+        if not n.conns_ready:
+            self.text(x + w / 2, y + h / 2, "Scanning connections…", 10, MUTED, anchor="center")
+            return
+        top = n.conn_top
+        row, rh = y + 58, 40
+        rows = max(1, int((h - 58 - 6) // rh))
+        mx = max((c for _, c, _ in top), default=1)
+        for name, count, remote in top[:rows]:
+            self.text(x + 24, row, name if len(name) <= 24 else name[:23] + "…", 10, TEXT, True)
+            self.text(x + w - 24, row, str(count), 12, TEXT, False, "e", NUM)
+            self.text(x + w - 56, row, remote, 8, MUTED, anchor="e")
+            self.bar("conn " + name, x + 24, row + 14, w - 48, 6, count / mx * 100, MAGENTA)
+            row += rh
+        if not top:
+            self.text(x + w / 2, y + h / 2, "No established connections", 10, MUTED, anchor="center")
+
+    # ---- processes tab
+    def draw_processes(self, W, H):
+        s, pp = self.s, self.s.procs
+        pad, gap, top, th = 22, 16, 64, 88
+        tiles = (
+            ("Processes", str(pp.total_procs or s.nproc), f"{len(pp.rows)} unique programs", VIOLET),
+            ("Threads", f"{pp.total_threads:,}" if pp.total_threads else "…", "across all processes", CYAN),
+            ("CPU load", f"{s.cpu:.0f}%", f"{s.freq / 1000:.2f} GHz", CYAN),
+            ("Memory in use", f"{s.vm.used / 2**30:.1f} GB", f"of {s.vm.total / 2**30:.0f} GB", MAGENTA),
+        )
+        tw = (W - 2 * pad - 3 * gap) / 4
+        for i, (lab, val, sub, col) in enumerate(tiles):
+            self.tile(pad + i * (tw + gap), top, tw, th, lab, val, sub, col)
+        x, y = pad, top + th + gap
+        w, h = W - 2 * pad, H - pad - (top + th + gap)
+        self.card(x, y, w, h, VIOLET, "Processes",
+                  "grouped by program  ·  memory = private working set  ·  click CPU or MEMORY to sort")
+        if not pp.ready:
+            self.text(x + w / 2, y + h / 2, "Measuring process activity…", 10, MUTED, anchor="center")
+            return
+        key = 1 if self.procs_sort == "cpu" else 2
+        rows = sorted(pp.rows, key=lambda r: -r[key])
+        name_x = x + 24
+        heat_x, heat_w = x + int(w * 0.27), int(w * 0.38)
+        cpu_r = heat_x + heat_w + 110
+        mem_r = cpu_r + 130
+        cnt_r = x + w - 24
+        hy = y + 62
+        self.label(name_x, hy, "Program")
+        rh = 26
+        ry0 = hy + 16
+        n = max(0, int((y + h - 14 - ry0) // rh))
+        rows = rows[:n]
+        # auto scale: the busiest program in view sets the top colour (at least 2%)
+        top = max([2.0] + [v for r in rows for v in r[5]])
+        self.label(heat_x, hy, f"CPU  ·  last 60 s  ·  scale 0-{top:.0f}%")
+        self.heat_legend(heat_x + heat_w, hy)
+        for k, label, right in (("cpu", "CPU", cpu_r), ("mem", "Memory", mem_r)):
+            on = self.procs_sort == k
+            self.text(right, hy, label.upper() + ("  ▼" if on else ""), 8, TEXT if on else MUTED, True, "e")
+            self.add_hit(right - 90, hy - 10, right + 4, hy + 10, lambda k=k: self.set_sort(k))
+        self.label(cnt_r, hy, "Procs", anchor="e")
+        if not rows:
+            return
+        self.heat(heat_x, ry0, heat_w, len(rows) * rh, [[min(100.0, v * 100 / top) for v in r[5]] for r in rows])
+        for i, (name, cpu, mem, count, _, _) in enumerate(rows):
+            cy = ry0 + i * rh + rh / 2
+            if i:  # row gaps over the heat strip
+                self.c.create_line(heat_x, ry0 + i * rh, heat_x + heat_w, ry0 + i * rh, fill=CARD, width=4)
+            self.text(name_x, cy, name if len(name) <= 30 else name[:29] + "…", 10, TEXT, True)
+            self.text(cpu_r, cy, f"{cpu:.1f}%", 11, load_color(cpu, TEXT if cpu >= 1 else MUTED), False, "e", NUM)
+            self.text(mem_r, cy, fmt_bytes(mem), 11, TEXT, False, "e", NUM)
+            self.text(cnt_r, cy, str(count), 10, MUTED, False, "e", NUM)
+
+    # ---- mini mode
+    def layout_mini(self, W, H):
+        s, pad = self.s, 14
+        self.c.create_text(pad, 20, text="PULSE", anchor="w", fill=TEXT, font=(NUM, 12, "bold"))
+        if self.alerts:
+            self.text(pad + 62, 20, f"⚠ {len(self.alerts)}", 9, HOT, True)
+        elif self.recorder.active:
+            self.text(pad + 62, 20, "● REC", 8, HOT, True)
+        self.pill(W - pad - 50, 8, 50, 22, "FULL", False, TEXT, self.toggle_mini)
+        self.pill(W - pad - 50 - 6 - 44, 8, 44, 22, "PIN", self.pinned, CYAN, self.toggle_pin)
+        g = s.gpu
+        cpu_d = f"{s.freq / 1000:.2f} GHz" + (f"  ·  {s.cpu_temp:.0f} °C" if s.cpu_temp is not None else "")
+        rows = [("CPU", CYAN, f"{s.cpu:.0f}%", cpu_d, s.cpu)]
+        if g:
+            u = g["util"] or 0
+            rows.append(("GPU", MAGENTA, f"{u:.0f}%", f"{(g['temp'] or 0):.0f} °C  ·  {(g['power'] or 0):.0f} W", u))
+        rows.append(("RAM", VIOLET, f"{s.vm.percent:.0f}%",
+                     f"{s.vm.used / 2**30:.1f} / {s.vm.total / 2**30:.0f} GB", s.vm.percent))
+        rows.append(("NET", AMBER, f"▼ {fmt_bytes(s.down, True)}", f"▲ {fmt_bytes(s.up, True)}", None))
+        y0 = 40
+        rh = (H - y0 - 8) / len(rows)
+        for i, (label, col, val, detail, pct) in enumerate(rows):
+            ry = y0 + i * rh
+            self.c.create_oval(pad, ry + 7, pad + 6, ry + 13, fill=col, outline="")
+            self.text(pad + 12, ry + 10, label, 8, MUTED, True)
+            self.text(pad + 48, ry + 10, val, 12, TEXT, False, "w", NUM)
+            self.text(W - pad, ry + 10, detail, 8, MUTED, False, "e")
+            if pct is None:
+                peak = max(max(s.down_hist), 256 * 1024)
+                self.spark(pad, ry + 21, W - 2 * pad, max(8, rh - 26), s.down_hist, col, peak)
+            else:
+                self.bar("mini " + label, pad, ry + 22, W - 2 * pad, 5, pct, load_color(pct, col))
+
+    # ---- alerts / status overlay
+    def dismiss_alerts(self):
+        self._dismissed = set(self._alerted)
+        self.rec_error = ""
+        self._size = None
+
+    def draw_alerts(self, W, H):
+        show = bool(self._alerted - self._dismissed)
+        lines = list(self.alerts[:4]) if show else []
+        if self.rec_error:
+            lines.append(self.rec_error)
+        if not lines:
+            return
+        w = 330
+        h = 40 + len(lines) * 19
+        x, y = W - 22 - w - 14, H - 22 - h - 14
+        self.c.extra = ("overlay",)  # raised above the animated layer every frame
+        self.rrect(x, y, w, h, 12, blend(HOT, CARD, 0.14), HOT)
+        n = len(self.alerts) if show else 0
+        self.text(x + 16, y + 19, f"⚠  {n} ALERT{'S' if n != 1 else ''}" if n else "⚠  NOTICE", 9, HOT, True)
+        self.text(x + w - 16, y + 19, "click to dismiss", 8, MUTED, False, "e")
+        for i, line in enumerate(lines):
+            self.text(x + 16, y + 40 + i * 19, line, 9, TEXT)
+        self.c.extra = ()
+        self.add_hit(x, y, x + w, y + h, self.dismiss_alerts)
+
+    # ---- frame
+    def frame(self):
+        t0 = time.perf_counter()
+        now = time.monotonic()
+        self.dt = min(now - self._last_frame, 0.1)
+        self._last_frame = now
+        iconic = self.root.state() == "iconic"
+        visible = not iconic and not self.mini
+        self.s.net.set_fast(self.tab == "network" and visible)      # 10 Hz only while on screen
+        self.s.procs.set_active(self.tab == "processes" and visible)
+        if iconic:                          # minimised: keep sampling, alerts and logging; skip drawing
+            if now - self.s._t >= 1.0:
+                self.s.update()
+                self.after_sample()
+            self._size = None               # full redraw on restore
+            self.root.after(250, self.frame)
+            return
+        if self.cv.winfo_width() < 280 or self.cv.winfo_height() < 170:  # not laid out yet
+            self.root.after(30, self.frame)
+            return
+        full = False
+        if now - self.s._t >= 1.0:          # new sample -> redraw everything
+            self.s.update()
+            self.after_sample()
+            full = True
+        W, H = self.cv.winfo_width(), self.cv.winfo_height()
+        if (W, H) != self._size:
+            self._size = (W, H)
+            full = True
+        self.frac = min((now - self.s._t) / 1.0, 1.0)
+        self.c.mode = "both" if full else "a"
+        self.cv.delete("all" if full else "a")
+        if full:
+            self.imgs = []
+            self.anim_calls = []
+            self.wave_geom = None
+            self.layout(W, H)
+        else:
+            for fn, a, k in self.anim_calls:
+                fn(self, *a, **k)
+            # waveform has its own layer, refreshed whenever a new 10 Hz sample lands
+            if self.wave_geom and self.s.net.seq != self._wave_seq:
+                self.c.mode = "w"
+                self.cv.delete("w")
+                self.draw_wave()
+                self.cv.tag_lower("w", "wgrid")  # keep the grid gaps on top
+            self.cv.tag_raise("overlay")  # alert panel stays above redrawn graphs/bars
+        self.root.after(max(1, int(30 - (time.perf_counter() - t0) * 1000)), self.frame)
+
+    def layout(self, W, H):
+        self.hits = []
+        if self.mini:
+            self.layout_mini(W, H)
+            return
+        c = self.c
+        pad = 22
+        c.create_text(pad, 34, text="PULSE", anchor="w", fill=TEXT, font=(NUM, 20, "bold"))
+        c.create_rectangle(pad + 92, 26, pad + 94, 42, fill=CYAN, outline="")
+        self.text(pad + 106, 34, self.host, 10, MUTED)
+        self.draw_tabs(W)
+        self.draw_header_right(W)
+        if self.tab == "network":
+            self.draw_network(W, H)
+        elif self.tab == "processes":
+            self.draw_processes(W, H)
+        else:
+            self.draw_overview(W, H)
+        self.draw_alerts(W, H)
+
+    def draw_overview(self, W, H):
+        pad, gap = 22, 16
+        top = 64
+        avail = H - top - pad - gap
+        h1 = int(avail * 0.52)
+        h2 = avail - h1
+        half = (W - 2 * pad - gap) / 2
+        self.draw_cpu(pad, top, half, h1)
+        self.draw_gpu(pad + half + gap, top, half, h1)
+        third = (W - 2 * pad - 2 * gap) / 3
+        y2 = top + h1 + gap
+        self.draw_mem(pad, y2, third, h2)
+        self.draw_disk(pad + third + gap, y2, third, h2)
+        self.draw_net(pad + 2 * (third + gap), y2, third, h2)
+
+
+if __name__ == "__main__":
+    App().root.mainloop()
